@@ -49,10 +49,13 @@ grafana:
     server:
       root_url: https://grafana.chifor.dev
     users:
-      # Custom landing page — the homelab-overview dashboard is provisioned
-      # via apps/manifests/grafana-dashboards/ ; the sidecar writes its JSON
-      # to /tmp/dashboards/ and Grafana picks this up as the org default.
-      default_home_dashboard_path: /tmp/dashboards/homelab-overview.json
+      # Custom landing page — the Incus Fleet dashboard ships its host-level
+      # rdxa metrics (CPU/memory/disk/network + estimated power + thermals)
+      # plus per-Incus-instance metrics, so it's the most informative single
+      # view at login. The sidecar mounts dashboard JSON at /tmp/dashboards/
+      # using each ConfigMap key as the filename (incus-fleet-dashboard
+      # ConfigMap → /tmp/dashboards/dashboard-incus-fleet.json).
+      default_home_dashboard_path: /tmp/dashboards/dashboard-incus-fleet.json
     auth:
       # Disable forced login redirect; the standard Grafana login still works
       # for "admin" while the OIDC button appears alongside it.
