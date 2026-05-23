@@ -10,7 +10,6 @@
   "links": [
     {"title": "Longhorn Monitoring", "type": "dashboards", "tags": ["longhorn"], "asDropdown": false, "icon": "external link", "includeVars": false, "keepTime": true},
     {"title": "cert-manager", "type": "dashboards", "tags": ["cert-manager"], "asDropdown": false, "icon": "external link", "includeVars": false, "keepTime": true},
-    {"title": "rdxa hosts", "type": "dashboards", "tags": ["rdxa"], "asDropdown": false, "icon": "external link", "includeVars": false, "keepTime": true},
     {"title": "Kubernetes Cluster", "type": "link", "url": "/d/efa86fd1d0c121a26444b636a3f509a8/kubernetes-compute-resources-cluster", "icon": "external link"},
     {"title": "Node Exporter", "type": "link", "url": "/d/200ac8fdbfbb74b39aff88118e4d1c2c/kubernetes-compute-resources-node-pods", "icon": "external link"}
   ],

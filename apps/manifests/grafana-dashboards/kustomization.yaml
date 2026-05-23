@@ -22,6 +22,3 @@ configMapGenerator:
   - name: dashboard-cert-manager
     files:
       - cert-manager.json
-  - name: dashboard-rdxa-hosts
-    files:
-      - rdxa-hosts.json
