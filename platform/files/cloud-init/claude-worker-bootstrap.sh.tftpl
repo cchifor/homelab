@@ -992,10 +992,17 @@ fi
 # both panes wrapped in retry loops so a panic (see KNOWN ISSUE in the gh-dash
 # block above) or a Ctrl-C re-launches instead of killing the pane and breaking
 # the window. Requires `gh auth login` to have been run once for the user.
+#
+# Use the standalone /usr/local/bin/gh-dash binary (installed earlier in this
+# script) instead of `gh dash` (the extension form). The two are functionally
+# identical, but `gh dash` requires `gh extension install dlvhdr/gh-dash` to
+# have been run for each user — the bootstrap doesn't do that, so a fresh VM
+# would land on `gh --help` output instead of the dashboard (observed on
+# claude-worker-2..4 after the 2026-05-22 bootstrap re-run).
 tmux new-session  -d -s "$SESSION" -n home -c "/workspace/$USER"
 tmux new-window   -t "$SESSION:" -n system  'while true; do htop; sleep 0.5; done'
 tmux new-window   -t "$SESSION:" -n jobs    'while true; do journalctl -u "claude-job@*.service" -f --no-pager 2>/dev/null || sudo journalctl -f; sleep 0.5; done'
-tmux new-window   -t "$SESSION:" -n github -c "/workspace/$USER" 'while true; do gh dash; sleep 0.5; done'
+tmux new-window   -t "$SESSION:" -n github -c "/workspace/$USER" 'while true; do gh-dash; sleep 0.5; done'
 tmux split-window -t "$SESSION:github" -v -l 35% 'while true; do watch -tc -n 15 gh-actions-fleet; sleep 0.5; done'
 tmux select-pane  -t "$SESSION:github.1"
 tmux new-window   -t "$SESSION:" -n docker  'while true; do oxker; sleep 0.5; done'
