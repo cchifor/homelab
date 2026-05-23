@@ -10,6 +10,7 @@
   "links": [
     {"title": "Longhorn Monitoring", "type": "dashboards", "tags": ["longhorn"], "asDropdown": false, "icon": "external link", "includeVars": false, "keepTime": true},
     {"title": "cert-manager", "type": "dashboards", "tags": ["cert-manager"], "asDropdown": false, "icon": "external link", "includeVars": false, "keepTime": true},
+    {"title": "rdxa hosts", "type": "dashboards", "tags": ["rdxa"], "asDropdown": false, "icon": "external link", "includeVars": false, "keepTime": true},
     {"title": "Kubernetes Cluster", "type": "link", "url": "/d/efa86fd1d0c121a26444b636a3f509a8/kubernetes-compute-resources-cluster", "icon": "external link"},
     {"title": "Node Exporter", "type": "link", "url": "/d/200ac8fdbfbb74b39aff88118e4d1c2c/kubernetes-compute-resources-node-pods", "icon": "external link"}
   ],
@@ -127,37 +128,6 @@
       "fieldConfig": {"defaults": {"unit": "decbytes", "color": {"mode": "palette-classic"}, "custom": {"drawStyle": "line", "fillOpacity": 10, "lineWidth": 1}}, "overrides": []},
       "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "right", "calcs": ["last", "max"]}, "tooltip": {"mode": "multi"}},
       "targets": [{"expr": "longhorn_volume_actual_size_bytes", "refId": "A", "legendFormat": "{{pvc}}"}]
-    },
-
-    {
-      "id": 40, "type": "row", "title": "rdxa hosts (estimated power + thermals)", "gridPos": {"h": 1, "w": 24, "x": 0, "y": 32}, "collapsed": false
-    },
-    {
-      "id": 41, "type": "timeseries", "title": "rdxa estimated power",
-      "description": "Software estimate: 3.0 W baseline + 0.85 W per busy core-equivalent (weighted across QCS6490's 4x Kryo Silver / 3x Kryo Gold / 1x Gold Prime). The QCS6490 SoC and on-board TPS65219 PMIC expose no power telemetry to userspace, so this is the best the kernel can give us. Range ~3 W idle, ~10 W full load. Excludes GPU (idle here), NVMe transients, and ethernet PHY; calibrate against a smart plug if precision matters.",
-      "datasource": {"type": "prometheus", "uid": "prometheus"},
-      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 33},
-      "fieldConfig": {"defaults": {"unit": "watt", "min": 0, "color": {"mode": "palette-classic"}, "custom": {"drawStyle": "line", "fillOpacity": 10, "lineWidth": 2, "showPoints": "never"}}, "overrides": []},
-      "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["last", "mean", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [{"expr": "label_replace(3.0 + 0.85 * sum by (instance) (rate(node_cpu_seconds_total{instance=~\"192\\\\.168\\\\.0\\\\.13[1-4]:9100\",mode!=\"idle\"}[5m])), \"host\", \"rdxa$1\", \"instance\", \"192\\\\.168\\\\.0\\\\.13([1-4]):9100\")", "refId": "A", "legendFormat": "{{host}}"}]
-    },
-    {
-      "id": 42, "type": "timeseries", "title": "rdxa CPU temperature (hottest core)",
-      "description": "Max across cpu0..cpu11 thermal zones per host. The QCS6490 SoC starts thermal throttling around ~85-95 C depending on the zone. Cores are the most reliable thermal indicator for an idle-network k3s workload.",
-      "datasource": {"type": "prometheus", "uid": "prometheus"},
-      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 33},
-      "fieldConfig": {"defaults": {"unit": "celsius", "color": {"mode": "palette-classic"}, "custom": {"drawStyle": "line", "fillOpacity": 10, "lineWidth": 2, "showPoints": "never"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green"}, {"color": "yellow", "value": 70}, {"color": "orange", "value": 80}, {"color": "red", "value": 90}]}}, "overrides": []},
-      "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["last", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [{"expr": "label_replace(max by (instance) (node_thermal_zone_temp{instance=~\"192\\\\.168\\\\.0\\\\.13[1-4]:9100\",type=~\"cpu[0-9]+-thermal\"}), \"host\", \"rdxa$1\", \"instance\", \"192\\\\.168\\\\.0\\\\.13([1-4]):9100\")", "refId": "A", "legendFormat": "{{host}}"}]
-    },
-    {
-      "id": 43, "type": "timeseries", "title": "rdxa hottest sensor (any zone)",
-      "description": "Max across all 34 thermal zones (CPU, GPU, DDR, NSP, modem, NVMe, etc.). Useful early warning if a non-CPU subsystem heats up before the cores do.",
-      "datasource": {"type": "prometheus", "uid": "prometheus"},
-      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 33},
-      "fieldConfig": {"defaults": {"unit": "celsius", "color": {"mode": "palette-classic"}, "custom": {"drawStyle": "line", "fillOpacity": 10, "lineWidth": 2, "showPoints": "never"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green"}, {"color": "yellow", "value": 70}, {"color": "orange", "value": 80}, {"color": "red", "value": 90}]}}, "overrides": []},
-      "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["last", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [{"expr": "label_replace(max by (instance) (node_thermal_zone_temp{instance=~\"192\\\\.168\\\\.0\\\\.13[1-4]:9100\"}), \"host\", \"rdxa$1\", \"instance\", \"192\\\\.168\\\\.0\\\\.13([1-4]):9100\")", "refId": "A", "legendFormat": "{{host}}"}]
     }
   ]
 }
