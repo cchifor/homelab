@@ -318,6 +318,13 @@ variable "incus_remote_address" {
   description = "IP or hostname of any cluster member the operator's Incus client should talk to. Cluster ops are forwarded across members internally, so picking the leader (rdxa1) is fine; pick whichever node is most stable."
 }
 
+variable "incus_trust_token" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "One-time trust token used to enroll a client certificate with the cluster on first connection. Generate with `sudo incus config trust add tf-operator --projects default` on any cluster member. Pass via TF_VAR_incus_trust_token. After a successful first connection, the provider caches the client cert in %APPDATA%\\incus\\ (Windows) or ~/.config/incus/ (Linux/macOS); subsequent runs can leave this empty."
+}
+
 variable "incus_target_pool" {
   type        = string
   default     = "default"

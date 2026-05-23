@@ -999,7 +999,13 @@ tmux new-window   -t "$SESSION:" -n github -c "/workspace/$USER" 'while true; do
 tmux split-window -t "$SESSION:github" -v -l 35% 'while true; do watch -tc -n 15 gh-actions-fleet; sleep 0.5; done'
 tmux select-pane  -t "$SESSION:github.1"
 tmux new-window   -t "$SESSION:" -n docker  'while true; do oxker; sleep 0.5; done'
-tmux new-window   -t "$SESSION:" -n cluster 'while true; do k9s --kubeconfig=$HOME/.kube/config 2>/dev/null || (echo "k9s unavailable; using watch fallback"; watch -n2 kubectl get pods -A); sleep 0.5; done'
+# cluster window: k9s in a retry loop. If k9s exits non-zero (e.g. kubeconfig
+# missing at first boot before the terraform kubeconfig fan-out has run), print
+# a one-shot kubectl probe and sleep — DO NOT run `watch` as a fallback. A
+# long-running fallback traps the loop forever even after the kubeconfig is
+# deployed later; this caused k9s to be missing from claude-worker-2..4 until
+# the watch processes were manually killed (2026-05-20).
+tmux new-window   -t "$SESSION:" -n cluster 'while true; do clear; k9s --kubeconfig=$HOME/.kube/config 2>/dev/null || { echo "k9s exited (retrying in 2s). kubectl probe:"; kubectl --kubeconfig=$HOME/.kube/config get nodes 2>&1 | head -6; }; sleep 2; done'
 tmux new-window   -t "$SESSION:" -n cheats  'while true; do clear; pr -m -t -w $(tput cols) /usr/local/share/cheat-tmux.txt /usr/local/share/cheat-linux.txt | less -R; done'
 tmux select-window -t "$SESSION:home"
 exec tmux attach -t "$SESSION"

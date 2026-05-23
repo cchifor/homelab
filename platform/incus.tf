@@ -56,6 +56,14 @@ resource "incus_storage_volume" "claude_worker_data" {
   config = {
     size = var.incus_claude_worker_data_size
   }
+
+  # project + remote are populated by terraform import from the live volume
+  # but the resource block doesn't declare them (defaults are used at create
+  # time). Without ignore_changes terraform would diff them to null and force
+  # a destroy/replace, wiping /workspace data.
+  lifecycle {
+    ignore_changes = [project, remote]
+  }
 }
 
 # -----------------------------------------------------------------------------
@@ -143,6 +151,15 @@ resource "incus_instance" "claude_worker" {
   }
 
   depends_on = [incus_storage_volume.claude_worker_data]
+
+  # image is a launch-time argument for incus_instance; after the VM exists
+  # the attribute is null in state but the resource block still references it.
+  # project + remote are similarly populated by import and would diff to null
+  # without explicit declaration. Without ignore_changes terraform would force
+  # a destroy/replace on every plan, destroying the running VM.
+  lifecycle {
+    ignore_changes = [image, project, remote]
+  }
 }
 
 # -----------------------------------------------------------------------------
@@ -158,7 +175,11 @@ resource "null_resource" "claude_worker_incus_bootstrap" {
   depends_on = [incus_instance.claude_worker]
 
   triggers = {
-    vm_id = incus_instance.claude_worker[each.key].id
+    # vm_mac instead of .id: the lxc/incus provider (terraform-plugin-framework
+    # based) doesn't expose .id. mac_address is computed-once at instance launch
+    # (from volatile.eth0.hwaddr), so destroying + recreating the VM picks a
+    # new MAC and re-triggers the bootstrap.
+    vm_mac = incus_instance.claude_worker[each.key].mac_address
     # Re-run when the bootstrap template changes. The actual rendered content
     # is the source of truth so any edit to the .tftpl triggers a re-apply.
     script_sha = sha256(templatefile("${path.module}/files/cloud-init/claude-worker-bootstrap.sh.tftpl", {
@@ -194,6 +215,76 @@ resource "null_resource" "claude_worker_incus_bootstrap" {
       "chmod +x /tmp/claude-worker-bootstrap.sh",
       "sudo /tmp/claude-worker-bootstrap.sh",
       "rm -f /tmp/claude-worker-bootstrap.sh",
+    ]
+  }
+}
+
+# -----------------------------------------------------------------------------
+# Kubeconfig fan-out to the Incus-hosted claude-worker VMs.
+#
+# The Proxmox claude-worker VM at 192.168.0.190 is handled by
+# null_resource.claude_worker_kubeconfigs in main.tf. The Incus VMs at
+# 192.168.0.141..144 need the same two kubeconfigs (RO for c4 + claude-agent
+# users, RW gated behind sudo). The locals
+# claude_worker_ro_kubeconfig / claude_worker_rw_kubeconfig live in main.tf
+# and are reused here.
+#
+# Targets are hardcoded (not derived from local.claude_workers) so this works
+# regardless of whether var.workers has been updated to the rdxa* naming
+# scheme (the var.workers map still carries stale q6a-* entries as of
+# 2026-05-20; the Incus VMs were imported into state directly).
+# -----------------------------------------------------------------------------
+locals {
+  claude_worker_incus_targets = var.claude_worker_enabled ? {
+    "claude-worker-1" = "192.168.0.141"
+    "claude-worker-2" = "192.168.0.142"
+    "claude-worker-3" = "192.168.0.143"
+    "claude-worker-4" = "192.168.0.144"
+  } : {}
+}
+
+resource "null_resource" "claude_worker_incus_kubeconfigs" {
+  for_each = local.claude_worker_incus_targets
+
+  depends_on = [
+    null_resource.claude_worker_incus_bootstrap,
+    data.kubernetes_secret.claude_agent_ro_token,
+    data.kubernetes_secret.claude_agent_rw_token,
+  ]
+
+  triggers = {
+    ro_sha  = sha256(local.claude_worker_ro_kubeconfig)
+    rw_sha  = sha256(local.claude_worker_rw_kubeconfig)
+    host_ip = each.value
+  }
+
+  connection {
+    type        = "ssh"
+    host        = each.value
+    user        = "c4"
+    private_key = file(pathexpand("~/.ssh/id_ed25519"))
+    timeout     = "5m"
+  }
+
+  provisioner "file" {
+    content     = local.claude_worker_ro_kubeconfig
+    destination = "/tmp/sa-ro.kubeconfig"
+  }
+
+  provisioner "file" {
+    content     = local.claude_worker_rw_kubeconfig
+    destination = "/tmp/sa-rw.kubeconfig"
+  }
+
+  provisioner "remote-exec" {
+    inline = [
+      "sudo install -d -m 0700 -o c4 -g c4 /home/c4/.kube",
+      "sudo install -m 0600 -o c4 -g c4 /tmp/sa-ro.kubeconfig /home/c4/.kube/config",
+      "sudo install -d -m 0700 -o claude-agent -g claude-agent /home/claude-agent/.kube",
+      "sudo install -m 0600 -o claude-agent -g claude-agent /tmp/sa-ro.kubeconfig /home/claude-agent/.kube/config",
+      "sudo install -d -m 0700 -o root -g root /etc/claude-agent",
+      "sudo install -m 0400 -o root -g root /tmp/sa-rw.kubeconfig /etc/claude-agent/kube-rw-config",
+      "rm -f /tmp/sa-ro.kubeconfig /tmp/sa-rw.kubeconfig",
     ]
   }
 }
