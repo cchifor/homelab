@@ -31,3 +31,8 @@ Thumbs.db
 
 # Per-chart generated secrets (apps/charts/*-values/.secrets.env)
 **/.secrets.env
+
+# Operational ephemera: codex-reviewed-planning skill creates throwaway
+# worktrees under .claude/worktrees/<branch>/ during plan + impl review
+# rounds. Not project artefacts; safe to ignore.
+.claude/
