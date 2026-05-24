@@ -160,10 +160,8 @@ OnCalendar=hourly
 EOF
 if ! cmp -s "$_timer_dropin_new" /etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf 2>/dev/null; then
   install -m 0644 -o root -g root "$_timer_dropin_new" /etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf
-  systemctl daemon-reload
 fi
 rm -f "$_timer_dropin_new"
-systemctl enable --now systemd-tmpfiles-clean.timer >/dev/null 2>&1 || true
 
 # Layer 4: operator-editable excludes (write only if absent so edits survive)
 if [ ! -f /etc/tmpfiles.d/zz-tmp-keep.conf ]; then
@@ -181,27 +179,46 @@ EOF
 fi
 
 # Layer 3: bind-mount /tmp onto /workspace/.tmp (idempotent).
-# Assumes /workspace is already mounted by an earlier bootstrap section.
+# Hard precondition: /workspace must be mounted. Without it, /workspace/.tmp
+# lands on root fs and the bind defeats the capacity + safety design.
+mountpoint -q /workspace || { echo "ERROR: /workspace is not mounted; refusing to set up /tmp bind" >&2; exit 1; }
+
 mkdir -p /workspace/.tmp
 chmod 1777 /workspace/.tmp
 chown root:root /workspace/.tmp
 if ! grep -qE '^/workspace/\.tmp[[:space:]]+/tmp[[:space:]]' /etc/fstab; then
   printf '/workspace/.tmp\t/tmp\tnone\tbind,nodev,nosuid,nofail,x-systemd.requires=/workspace\t0\t0\n' >> /etc/fstab
-  systemctl daemon-reload
 fi
+
+# Unconditional daemon-reload so systemd picks up the fstab + timer drop-in.
+# Matches the plan's explicit sequencing; cheap on no-op runs.
+systemctl daemon-reload
+
 # First-time live swap: only if /tmp is not already bound to /workspace/.tmp.
+# Crash-safe: if a prior run crashed mid-swap, /tmp.preswap exists and /tmp
+# may be missing or empty. Recover by ensuring /tmp exists with 1777 and
+# completing the mount. Operator reclaims /tmp.preswap manually (plan
+# § "One-shot apply" step 5).
 if ! findmnt -n /tmp 2>/dev/null | grep -q '/workspace/\.tmp'; then
-  # Atomic: rename existing /tmp out of the way, create fresh, mount bind.
-  # Open file handles in /tmp.preswap stay valid against the renamed inode
-  # via /proc/PID/cwd or open fds, but no NEW lookups via /tmp/... resolve
-  # there. Plan §"One-shot apply" step 5 handles reclaim of /tmp.preswap.
-  if [ ! -d /tmp.preswap ]; then
+  if [ -d /tmp.preswap ]; then
+    # Recovery: a prior run did `mv /tmp /tmp.preswap` and crashed before
+    # mounting. /tmp may or may not exist yet. Ensure it does, 1777, then
+    # mount over it.
+    [ -d /tmp ] || mkdir /tmp
+    chmod 1777 /tmp
+  else
+    # Normal first-time path.
     mv /tmp /tmp.preswap
-    mkdir -p /tmp
+    mkdir /tmp
     chmod 1777 /tmp
   fi
   mount /tmp 2>/dev/null || mount -o bind,nodev,nosuid /workspace/.tmp /tmp
 fi
+
+# Enable the timer last, so daemon-reload above has picked up the drop-in.
+# No stderr suppression: a failure here means Layer 2 is broken and we want
+# the bootstrap log to surface it.
+systemctl enable --now systemd-tmpfiles-clean.timer
 
 cat > /usr/local/bin/gh-actions-fleet <<'EOF'
 #!/usr/bin/env bash
