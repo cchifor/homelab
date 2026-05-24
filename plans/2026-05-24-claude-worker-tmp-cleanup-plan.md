@@ -272,4 +272,4 @@ on 2026-05-22 for the previous bootstrap re-run.
   `/tmp` semantics across reboots). Deferred unless leaks recur after
   this fix.
 
-<!-- codex-review-status: complete -->
+<!-- codex-review-status: finalized -->
