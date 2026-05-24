@@ -1,275 +1,323 @@
-# claude-worker /tmp cleanup — fix recurring root-fs exhaustion
+# claude-worker /tmp cleanup — generic /tmp hygiene, not per-tool patches
 
 ## Context
 
-`claude-worker-1` hit 31 GB root fs at 100% full on 2026-05-23. Root cause:
-400 leftover `/tmp/forge-dry-*` directories (~396 MB each, ~17 GB total) from
-`forge` dry-runs that don't self-clean. Manual `rm -rf` recovered the space
-that day; this plan prevents recurrence.
+`claude-worker-1` hit 31 GB root fs at 100% full on 2026-05-23. The proximal
+cause was 400 leftover `/tmp/forge-dry-*` scaffolds (~396 MB each, ~17 GB
+total) from `forge --dry-run` invocations that don't self-clean. Manual
+`rm -rf` recovered the space that day.
 
-A surprising prior-art discovery on the VM:
-`/etc/tmpfiles.d/clean-test-residue.conf` already exists (written by the
-current bootstrap template at line 101 of
-`platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl`) with rules
-that LOOK like they should handle this:
+**`forge-dry-*` is a symptom, not the disease.** The same class of bug
+will recur tomorrow under a different name — `cargo-target-XXX`,
+`webpack-cache-XXX`, `vite-build-XXX`, any tool that writes scratch to
+`/tmp` and forgets to clean up. A per-pattern allowlist of "known leaks"
+is hostile to maintenance and won't catch the next pattern.
+
+The right framing is the Unix social contract for `/tmp`, which has been
+in place since the 80s: **`/tmp` is ephemeral, machine-wipeable scratch.
+Anything in it has no guaranteed lifetime.** Distros enforce this with
+periodic aging. Tools are expected to either clean up after themselves or
+treat `/tmp` content as disposable. Our problem is that the system layer
+of that contract isn't being enforced on these VMs:
+
+- Debian 12 ships `/usr/lib/tmpfiles.d/tmp.conf` with
+  `q /tmp 1777 root root -` (the `-` age means **no time-based cleanup**).
+  Fedora/RHEL ship `D /tmp 1777 root root 10d` by default. Debian
+  deliberately leaves `/tmp` retention to the operator.
+- The bootstrap template tried to add a guard via
+  `/etc/tmpfiles.d/clean-test-residue.conf` (lines 100-107 of
+  `platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl`), but the
+  rule type is semantically wrong: `d /tmp/forge-dry-* 1d` cleans
+  **contents inside** matching directories, not the directories
+  themselves. The outer `forge-dry-XXX/` scaffolds accumulate forever.
+
+So we have two compounding bugs: leaky applications + no system-side
+retention. We can only fix the second one in this repo.
+
+### Capacity math (drives the cadence + cleanup-target decision)
+
+Observed at 2026-05-23: 400 dirs over 3 days = **~130 dirs/day × 396 MB
+≈ 52 GB/day produced** at the peak observed rate. Bursts can be higher.
+With a 31 GB root fs, no retention strategy that lets `/tmp` content
+live for ≥1 day on root can survive a moderate burst. Two design knobs:
+
+- **Where `/tmp` lives.** On the 31 GB root, every leaky day risks fill.
+  On `/workspace` (47 GB), the same leak buys ~1 extra day. Neither is
+  unbounded.
+- **How aggressive retention is.** `12 h` retention + `hourly` cleanup
+  bounds peak residue at ~26 GB (the maximum 12-h burst) plus the
+  in-flight hour. Tightening to `6 h` halves that. `24 h` is too lax
+  for this workload.
+
+This plan uses **`/tmp` on `/workspace` + `12 h` retention + hourly
+cleanup tick**, with monitoring as the safety net. If the burst rate
+ever exceeds ~24 GB/h sustained, no system-layer change saves us — that
+becomes a forge-side problem with monitoring catching it before
+catastrophic failure.
+
+## Approach — five-layer defense, all standard mechanisms
+
+### Layer 1 — Aggressive `/tmp` aging via standard `systemd-tmpfiles`
+
+Replace the broken `clean-test-residue.conf` with a single generic rule
+that ages out **everything** in `/tmp` not modified in the last 12 hours:
 
 ```
-d /tmp/forge-*      1777 root root 1d  -
-d /tmp/forge-dry-*  1777 root root 1d  -
-d /tmp/pytest-*     1777 root root 1d  -
-d /tmp/snap_*       1777 root root 1d  -
+# /etc/tmpfiles.d/00-tmp-retention.conf
+#
+# Override Debian's default no-age /tmp policy. Anything in /tmp not
+# modified in 12 h is fair game for systemd-tmpfiles-clean. Pattern-
+# agnostic — catches all current and future leaky scratch dirs without
+# enumerating tool names.
+#
+# /var/tmp retains the system default (30 d) elsewhere; this rule is
+# /tmp-only.
+d /tmp 1777 root root 12h
 ```
 
-But these rules are **semantically wrong** for the goal:
+The `d` type with `12h` age tells `systemd-tmpfiles --clean` to:
+- Walk `/tmp` recursively.
+- Delete any file/dir with mtime older than 12 h.
+- Remove empty parent dirs in `/tmp` afterward (this is what eventually
+  reaps `forge-dry-XXX/` once its contents are aged out).
+- Preserve `/tmp` itself.
 
-- `d <path> <age>` cleans **files inside** the directory matching `<path>`
-  older than `<age>`. It does NOT delete the parent directory itself.
-- Each `forge --dry-run` creates a brand-new `/tmp/forge-dry-XXX/` with
-  396 MB of fresh `node_modules` etc. Contents are <1 day old → nothing
-  meets the age threshold → cleaner does nothing.
-- Debian 12's default `/usr/lib/tmpfiles.d/tmp.conf` has
-  `D /tmp 1777 root root -` (no age field = no time-based cleanup), so
-  there is **no native systemd backstop** that removes old `/tmp/*` entries
-  — they accumulate forever absent our intervention.
+This is the canonical Linux mechanism. No custom script. No per-tool
+patterns.
 
-systemd-tmpfiles has no native syntax for "delete this parent dir if it
-itself hasn't been modified in N days" — the `r`/`R` types don't accept an
-age field. So the systemd-tmpfiles.d approach is a dead end for this shape
-of cleanup; we need a small script.
+### Layer 2 — Hourly cleanup tick (override the daily default)
 
-The bad config block is in the BOOTSTRAP TEMPLATE, so any VM that ran the
-current bootstrap revision has the file. Verification will confirm
-presence on all four (`claude-worker-1` has it for sure from the
-2026-05-23 incident; expect 2..4 too from the 2026-05-22 bootstrap re-run).
+`systemd-tmpfiles-clean.timer` runs daily by default (~17 min after the
+machine has been up >15 min, then every 24 h). That's too slow given
+our capacity math. Override with a drop-in:
 
-Plus: the user explicitly declined the systemd-tmpfiles guard on 2026-05-23
-("just clean now"). This plan revisits that decision now that we know the
-existing systemd-tmpfiles.d block is ineffective.
-
-### Capacity math (why hourly, not daily)
-
-Observed at the 2026-05-23 incident: 400 dirs over 3 days = **~130
-dirs/day × 396 MB ≈ 52 GB/day produced**. A daily cron + 24 h retention
-would accumulate up to a full day's worth of residue between sweeps —
-fits zero times in a 31 GB root fs. Hourly cron + 2 h retention bounds
-peak residue at roughly 2 h × (5–6 dirs/h avg) × 396 MB ≈ **~5 GB** at
-sustained average rates, with significant headroom for bursts. Sustained
-burst rate above ~13 GB/h would still fill root between cron ticks; that
-is a forge-side problem (out of scope here) and would warrant the
-Prometheus alert noted in Out of scope.
-
-The shorter (`/tmp/pytest-of-*`, `/tmp/snap_*`) patterns have much smaller
-footprints and are not the load shape that broke the box, so they keep a
-24 h retention.
-
-## Approach
-
-Replace the ineffective `clean-test-residue.conf` (in both the bootstrap
-template and on the running VMs) with an **hourly** cron script that does
-what tmpfiles can't: delete the parent directories themselves when they
-haven't been touched recently.
-
-### 1. New `/etc/cron.hourly/clean-tmp-residue` script
-
-```bash
-#!/bin/sh
-# Hourly removal of known leaky test/scaffold directories under /tmp.
-# Run as root via /etc/cron.hourly (Debian default 17 min past each hour,
-# via cron / anacron).
-#
-# Replaces /etc/tmpfiles.d/clean-test-residue.conf which used the `d` type
-# — that only cleans CONTENTS of matching directories, not the directories
-# themselves, so the outer /tmp/forge-dry-XXX scaffolds accumulated
-# indefinitely (2026-05-23 incident: 400 dirs, 17 GB, root fs 100% full).
-#
-# Each pattern is removed only if the directory mtime is older than the
-# per-pattern threshold. find is GNU findutils (Debian default), -maxdepth
-# is a GNU/BSD extension (not POSIX). rm --one-file-system refuses to
-# cross mount boundaries — a safety belt for root running rm under /tmp.
-#
-# Caveat (parent-dir mtime): mtime updates only on entries added/removed
-# at the dir's top level, not on nested writes. A dry-run that finished
-# populating >2 h ago is fair game; a still-active scaffold whose top
-# level was last modified within 2 h is preserved. forge dry-runs are
-# write-once scaffolds (populate, then abandoned), so this trade-off is
-# acceptable in practice. Anything you want to keep, copy out before the
-# next cron tick or move out of /tmp.
-
-set -eu
-
-clean() {
-  pattern="$1"
-  threshold_min="$2"
-  # Preview targets to stdout (captured by cron → MAILTO if configured).
-  # `find ... || true` only on the discovery step so a transient EACCES
-  # on a sibling /tmp entry doesn't abort the whole hourly run; the
-  # actual `rm` is allowed to fail loudly so cron mails the operator.
-  targets=$(find /tmp -maxdepth 1 -name "$pattern" -type d -mmin "+$threshold_min" -print 2>&1 || true)
-  [ -z "$targets" ] && return 0
-  echo "$targets" | sed 's/^/clean-tmp-residue: deleting /'
-  echo "$targets" | xargs -r rm -rf --one-file-system
-}
-
-clean 'forge-dry-*'   120     # 2 h — high-volume leak (~130/day × 396 MB)
-clean 'pytest-of-*'   1440    # 24 h — small footprint, conservative
-clean 'snap_*'        1440    # 24 h — small footprint, conservative
+```
+# /etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf
+[Timer]
+# Reset upstream's daily OnBootSec / OnUnitActiveSec and switch to a
+# wall-clock hourly cadence. Layer-1's 12 h retention plus this hourly
+# tick bounds peak /tmp residue at ~12 h of bursts (~24 GB at the
+# observed 2 GB/h average, more during peaks).
+OnBootSec=
+OnUnitActiveSec=
+OnCalendar=hourly
 ```
 
-Notes:
+`systemctl daemon-reload && systemctl restart systemd-tmpfiles-clean.timer`
+to pick up the new cadence.
 
-- **Drops `/tmp/forge-*`** — `forge-dry-*` is the known leak; the broader
-  `forge-*` was unnecessary scope expansion.
-- **`-mmin` not `-mtime`** — granularity in minutes is what we need
-  (`-mtime +0` means strictly >24 h, too coarse for the 2 h forge-dry
-  rule). `-mmin +120` = strictly more than 120 minutes on Debian/GNU
-  findutils. Verification step 2 plants sentinels at the boundary to
-  confirm the threshold behaves as documented on the actual VM.
-- **No `-depth`** — it was a no-op with `-maxdepth 1`; `rm -rf` handles
-  the recursive delete.
-- **No blanket `2>/dev/null` or `|| true` on the delete** — would hide
-  real failures from cron's MAILTO. Stderr from `find` discovery is
-  tolerated; `xargs … rm` failures surface normally.
-- **`--one-file-system`** — defensive: refuse to follow nested mount
-  points if a future scratch tool ever mounts something under `/tmp`.
-- **`set -eu`** — fail loud on undefined vars or unexpected errors.
+### Layer 3 — Move `/tmp` to `/workspace/.tmp`
 
-Mode `0755`, owned `root:root`.
+Bind-mount `/tmp` onto `/workspace/.tmp` so `/tmp` pressure no longer
+threatens the 31 GB root fs. `/workspace` is the 47 GB block volume
+already mounted on each VM (and already used for `/var/lib/docker` +
+`/var/lib/containerd` bind-mounts — same pattern).
 
-### 2. Replace the bad block in the bootstrap template, not just remove the file
+Two operational choices:
 
-`platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl` lines 100-107
-currently write `/etc/tmpfiles.d/clean-test-residue.conf` (the ineffective
-file). We **replace that block** with one that:
+- **Persistence across reboots**: bind-mounting to disk keeps content
+  across reboot. Standard tmpfs `/tmp` (Fedora-style) doesn't. For these
+  cattle-VMs the distinction is mostly moot — Layer 1+2 wipe stale
+  content quickly anyway.
+- **No RAM tax**: tmpfs would compete with the VM's 6 GiB RAM cap.
+  Disk-backed `/tmp` avoids that entirely; relevant given the observed
+  396 MB/run scaffold size.
 
-- Installs `/etc/cron.hourly/clean-tmp-residue` via a sha256 compare-then-
-  replace pattern (`cmp -s <new> <existing> || install -m 0755 -o root
-  -g root <new> <dst>`), so a no-op bootstrap re-run leaves the file's
-  mtime unchanged.
-- Deletes `/etc/tmpfiles.d/clean-test-residue.conf` if it still exists
-  from a prior bootstrap revision (`rm -f`).
+Wire it via `/etc/fstab`:
 
-Same idempotency style as elsewhere in the bootstrap (mountpoint guards,
-blkid label checks).
+```
+/workspace/.tmp  /tmp  none  bind,nofail,x-systemd.requires=/workspace  0  0
+```
 
-### 3. One-shot apply across the four VMs
+- `nofail` so a missing `/workspace` doesn't drop the boot into
+  emergency mode.
+- `x-systemd.requires=/workspace` ensures `/workspace` is mounted first
+  (avoids a race where `/tmp` binds onto an empty `/workspace`
+  mountpoint).
+- The bootstrap creates `/workspace/.tmp 1777 root:root` before adding
+  the fstab line and does the first `mount /tmp` itself; subsequent
+  boots pick it up via fstab.
 
-After the template change is committed, do NOT trigger a full bootstrap
-re-run via `tofu apply` — that's disruptive (kills tmux sessions, brief
-k3s reconverge). Instead:
+**Migration risk**: if anything has open file handles in `/tmp` when
+the bind activates, those handles point at the old (root-fs) inodes.
+First-run on a live VM needs a brief drain (described in §
+"One-shot apply"); fresh boots are unaffected.
 
-1. **Preview** on each VM: `find /tmp -maxdepth 1 -name 'forge-dry-*'
-   -type d -mmin +120 -print` so the operator sees what would be
-   deleted before any destructive action.
-2. **Push** `/etc/cron.hourly/clean-tmp-residue` directly via SSH +
-   `install -m 0755 -o root -g root`.
-3. **Remove** the stale `/etc/tmpfiles.d/clean-test-residue.conf` where
-   present (expected: all four VMs).
-4. **Run the script once** to validate; capture stdout (it prints the
-   target list).
+### Layer 4 — User-editable exclusions for opt-in long-lived scratch
 
-Total <30 s per VM; no service disruption.
+12 h retention will sweep things like `/tmp/rust-repro`,
+`/tmp/mutmut-pr-gate`, etc. that the user is actively using as
+multi-day scratch dirs. systemd-tmpfiles has a first-class mechanism
+for this: the `x` rule type (ignore path).
 
-### Heads-up: `script_sha` trigger consequence
+```
+# /etc/tmpfiles.d/zz-tmp-keep.conf
+#
+# Operator-editable exclusions. Anything listed here is excluded from
+# /tmp cleanup regardless of age. Use sparingly — /tmp is by convention
+# ephemeral; long-lived scratch belongs under /workspace/$USER/ instead.
+# Filename prefix "zz-" ensures these rules load AFTER 00-tmp-retention.
+
+# Examples (commented out by default):
+# x /tmp/rust-repro
+# x /tmp/mutmut-pr-gate
+```
+
+The bootstrap writes this file ONCE (only if absent) so operator edits
+survive subsequent bootstrap re-runs.
+
+### Layer 5 — Prometheus disk-pressure alert (defense in depth)
+
+If any of layers 1-4 fail (cleaner timer disabled, mount unit fails,
+burst rate exceeds design envelope), we want to find out before 100 %.
+Add a `PrometheusRule` against the existing kube-prometheus-stack:
+
+```yaml
+# Snippet for apps/charts/kube-prometheus-stack-values/values.yaml
+# (additionalPrometheusRulesMap section)
+node-disk-pressure:
+  groups:
+    - name: node-disk-pressure
+      rules:
+        - alert: NodeFilesystem80
+          expr: |
+            100 * (1 -
+              node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"}
+              /
+              node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs"}
+            ) > 80
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.instance }}: {{ $labels.mountpoint }} > 80% full"
+```
+
+Catches both root and `/workspace` for every node node-exporter sees,
+including the rdxa hosts AND the claude-worker VMs (per the recent
+"rdxa hosts" Incus-Fleet panel work). 15 m smoothing avoids paging on
+brief I/O spikes.
+
+## One-shot apply across the four VMs (live migration)
+
+After the bootstrap-template change is committed, do NOT trigger a full
+`tofu apply` (disruptive — see Heads-up below). Per-VM, in this order:
+
+1. **Pre-flight**: confirm `/workspace` has free space comparable to
+   current `/tmp` usage (`du -sh /tmp` vs `df /workspace`).
+2. **Stage**: `mkdir -p /workspace/.tmp && chmod 1777 /workspace/.tmp`.
+3. **Drain**: `lsof /tmp 2>/dev/null | tail -n +2` — if anything has
+   open handles, brief operator notice (or `sudo lsof -t /tmp | xargs
+   kill -HUP` if reckless; this plan does NOT do that automatically).
+4. **Migrate**: `cp -a /tmp/. /workspace/.tmp/` to preserve existing
+   contents the user might want, then add the fstab line, then
+   `mount /tmp` (the bind activates). Old root-fs `/tmp` content is now
+   shadowed; deleting it requires unbinding first or it'd delete from
+   `/workspace/.tmp` instead. Leave it shadowed; standard cleanup will
+   eventually clear it via Layer 1+2 once bound, or operator can
+   `umount /tmp && rm -rf /tmp/*` once they're confident.
+5. **Install Layer 1**: write `/etc/tmpfiles.d/00-tmp-retention.conf`,
+   delete the stale `clean-test-residue.conf`.
+6. **Install Layer 2**: drop the timer override + `systemctl
+   daemon-reload + systemctl restart systemd-tmpfiles-clean.timer`.
+7. **Install Layer 4**: write the empty `zz-tmp-keep.conf` template.
+8. **Sanity sweep**: `systemd-tmpfiles --clean /etc/tmpfiles.d/00-tmp-retention.conf`
+   manually once; observe what it deletes.
+9. **Layer 5**: apply the `PrometheusRule` via kustomize/helm (same
+   path as the rdxa-fleet dashboard work). One commit; cluster-wide.
+
+Total <2 min per VM; no service disruption.
+
+## Heads-up — `script_sha` trigger consequence
 
 Editing the bootstrap template changes the SHA Terraform uses in
 `null_resource.claude_worker_incus_bootstrap`'s trigger. The next
 **non-targeted** `tofu plan/apply` will plan a replacement for all four
-`claude_worker_incus_bootstrap[*]` resources → re-runs the bootstrap →
-**rebuilds each VM's tmux session** (any open work in tmux is lost).
+`claude_worker_incus_bootstrap[*]` resources → re-runs bootstrap →
+rebuilds each VM's tmux session (~16 s per VM observed on 2026-05-22).
 
-The bootstrap itself is idempotent and the rebuild is fast (~16 s
-observed during the 2026-05-22 apply). Same trade-off the user accepted
-on 2026-05-22 for the previous bootstrap re-run.
+Bootstrap is idempotent; this just means open tmux work is lost across
+the apply. Same trade-off accepted on 2026-05-22.
 
 ## Critical files
 
 - `platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl` — REPLACE
-  the existing bad tmpfiles.d write block at line 101 with the cron
-  install + stale file removal. Same idempotent-write pattern used
-  elsewhere in the script.
-- `<runtime only>` `/etc/cron.hourly/clean-tmp-residue` on each of
-  claude-worker-1..4 — the working artefact. Verification confirms
-  presence on all four.
-- `<runtime only>` removal of `/etc/tmpfiles.d/clean-test-residue.conf`
-  from every VM that has it (expected: all four, since the template
-  block has been deployed since the 2026-05-22 bootstrap re-run).
+  the existing bad `clean-test-residue.conf` write block at line 101
+  with:
+  1. `install`-from-content writes for the three new config files
+     (`00-tmp-retention.conf`, `zz-tmp-keep.conf` if absent, timer
+     drop-in).
+  2. `rm -f /etc/tmpfiles.d/clean-test-residue.conf`.
+  3. fstab line for `/tmp` bind + first-time mount.
+  4. `systemctl daemon-reload` + timer restart.
+  Mirrors existing idempotent-write patterns (`cmp -s` + `install`).
+- `apps/charts/kube-prometheus-stack-values/values.yaml` — add the
+  `additionalPrometheusRulesMap.node-disk-pressure` block.
+- `<runtime only>` per-VM `/etc/tmpfiles.d/00-tmp-retention.conf`,
+  `/etc/tmpfiles.d/zz-tmp-keep.conf`,
+  `/etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf`,
+  `/etc/fstab` line for `/tmp`, removal of
+  `/etc/tmpfiles.d/clean-test-residue.conf`.
 
 ## Verification
 
-1. **Script syntax**: `sh -n /etc/cron.hourly/clean-tmp-residue` exits 0.
-2. **Boundary tests on the actual VM** (claude-worker-1):
-   - Sentinel A — should be DELETED (just over 2 h):
-     `mkdir /tmp/forge-dry-sentinel-old &&
-      touch -d '2 hours 5 minutes ago' /tmp/forge-dry-sentinel-old`.
-   - Sentinel B — should be KEPT (just under 2 h):
-     `mkdir /tmp/forge-dry-sentinel-young &&
-      touch -d '1 hour 55 minutes ago' /tmp/forge-dry-sentinel-young`.
-   - Sentinel C — should be DELETED, demonstrates the documented
-     parent-mtime in-flight risk (a stale-looking parent gets
-     swept even when content nested inside is fresh):
-     ```
-     mkdir -p /tmp/forge-dry-sentinel-mixed/sub
-     echo init > /tmp/forge-dry-sentinel-mixed/sub/file
-     touch -d '3 hours ago' /tmp/forge-dry-sentinel-mixed   # parent only
-     echo update >> /tmp/forge-dry-sentinel-mixed/sub/file  # nested write
-     ```
-     After this, parent mtime = 3 h ago (matches `-mmin +120`),
-     but `sub/file` mtime is fresh. The cleaner uses parent mtime
-     only, so C is deleted. Operator takeaway: don't leave
-     long-lived nested work under `/tmp/forge-dry-*` — copy out
-     anything to keep, or stage it under `/workspace/$USER/`.
-   - Run `sudo /etc/cron.hourly/clean-tmp-residue`.
-   - Expect: A and C deleted, B preserved.
-3. **Cron pickup (Debian 12 specifics)**:
-   - `systemctl is-active cron` → `active`.
-   - `dpkg -s cron anacron 2>&1 | grep '^Status'` → both `installed`.
-   - `run-parts --test /etc/cron.hourly | grep clean-tmp-residue` →
-     prints the script path (proves filename has no invalid chars that
-     would skip it).
-   - `grep -E '^(@hourly|17 \*)' /etc/crontab /etc/anacrontab 2>/dev/null`
-     → confirms hourly dispatch.
-4. **Cross-VM presence** on `192.168.0.141..144`:
-   - `/etc/cron.hourly/clean-tmp-residue` exists with mode `0755`,
-     owner `root:root`, sha256 matching the canonical script.
-   - `/etc/tmpfiles.d/clean-test-residue.conf` does NOT exist.
-   - `run-parts --test /etc/cron.hourly` includes the script on each
-     of the four.
-5. **Root fs not regressed**: `df -h /` on each VM shows comfortable
-   free space immediately after the one-shot apply (currently ~17 GB
-   free on claude-worker-1 post-2026-05-23-cleanup; should stay above
-   ~10 GB across normal forge dry-run rates per the capacity math in
-   Context).
-6. **Post-deploy monitoring check (T+24 h)**: re-check `df -h /` on
-   all four VMs the day after deploy. If any VM crossed 80 % usage,
-   the cleaner isn't running or the burst rate exceeded the design
-   envelope — escalate (would justify the deferred Prometheus alert).
-7. **Idempotency (content/mode/owner, not mtime)**: re-running the
-   bootstrap template against an already-fixed VM yields no change in
-   the script's sha256, mode, or owner. mtime is allowed to move if
-   the bootstrap pipeline ever re-installs from a temp file — the
-   `cmp -s` guard skips the install when content matches, so mtime
-   should be stable too in practice, but the formal acceptance
-   criterion is content/mode/owner stability.
+1. **Tmpfiles syntax**:
+   `systemd-tmpfiles --create --dry-run /etc/tmpfiles.d/00-tmp-retention.conf`
+   exits 0.
+2. **Timer cadence**: `systemctl list-timers
+   systemd-tmpfiles-clean.timer` shows `OnCalendar=hourly` with next
+   trigger within the next hour. `systemctl status` confirms the
+   drop-in is loaded.
+3. **Boundary aging tests** on `claude-worker-1`:
+   - Sentinel A — DELETED (>12 h old):
+     `mkdir /tmp/sentinel-old && touch -d '13 hours ago' /tmp/sentinel-old`.
+   - Sentinel B — KEPT (<12 h old):
+     `mkdir /tmp/sentinel-young`.
+   - Sentinel C — KEPT via exclude (>12 h old, but excluded):
+     `mkdir /tmp/sentinel-keep && touch -d '24 hours ago'
+     /tmp/sentinel-keep`, then add `x /tmp/sentinel-keep` to
+     `/etc/tmpfiles.d/zz-tmp-keep.conf`.
+   - Run `sudo systemd-tmpfiles --clean`.
+   - Expect: A deleted, B kept, C kept. Demonstrates Layer 1 + 4 work
+     end-to-end.
+4. **`/tmp` is on `/workspace`** on each VM:
+   `findmnt /tmp` shows `/workspace/.tmp` as the source. `df /tmp`
+   shows the 47 GB block device, not the 31 GB root.
+5. **Cross-VM presence** on `192.168.0.141..144`:
+   - All four conf files exist with correct mode/owner; sha256 of the
+     two repo-managed files (`00-tmp-retention.conf`, timer drop-in)
+     matches canonical.
+   - `clean-test-residue.conf` is absent.
+   - `findmnt /tmp` shows `/workspace/.tmp` on each.
+6. **Prometheus alert**: `kubectl -n monitoring get prometheusrule |
+   grep node-disk-pressure` shows the rule loaded. `kubectl -n
+   monitoring exec prometheus-... -- promtool query instant '<expr>'`
+   returns rows for each node + filesystem, confirming the expression
+   evaluates.
+7. **Post-deploy disk check (T+24 h)**: `df -h /` and `df -h /workspace`
+   on all four VMs are well under 80 %. If any crossed 80 % despite
+   layers 1-4, Layer 5 should have fired — confirm the alert is in
+   `pending` or `firing` state.
+8. **Idempotency**: re-running the bootstrap template against a fixed
+   VM yields no observable changes in the new config files' content,
+   mode, or owner. `cmp -s` guard skips redundant writes so mtime is
+   stable in practice.
 
 ## Out of scope
 
-- **Fixing forge to clean up after itself**: forge's dry-run leaving
-  396 MB scaffolds is the real bug, but it's an upstream concern. The
-  cron script is a contention guard, not a root-cause fix.
-- **Tightening the global `/tmp` retention from 10 d to e.g. 3 d**: the
-  default Debian rule has no age (`D /tmp 1777 root root -`), so the
-  baseline retention is "until you reboot or until something deletes it".
-  Tightening would catch other unknown leaks but risks deleting
-  legitimate scratch dirs the user explicitly wants (e.g.
-  `/tmp/rust-repro`). Stay pattern-scoped.
-- **Prometheus alert for root fs >85 %**: noted as a separate
-  improvement worth doing later; not gating this fix. Would have caught
-  the 2026-05-23 incident at ~26 GB instead of waiting for 31 GB /
-  100 %. Also serves as the secondary monitoring net if the cleaner's
-  cron MAILTO is unconfigured or unread.
-- **Moving `/tmp` to `/workspace` or tmpfs**: bigger change with
-  cross-cutting side effects (tmpfs caps at RAM size; bind-mount changes
-  `/tmp` semantics across reboots). Deferred unless leaks recur after
-  this fix.
+- **Fixing forge to clean up its dry-runs**: upstream concern. This
+  plan contains damage at the system layer; the application-layer bug
+  remains.
+- **Switching `/tmp` to tmpfs (Fedora-style)**: would tie `/tmp` size
+  to RAM (6 GiB per VM, minus k8s + Incus + agents ≈ 2-3 GiB
+  available). Too tight for the observed 396 MB/run scaffolds running
+  in parallel. Disk-backed `/tmp` on `/workspace` gives 47 GB headroom
+  for no RAM cost.
+- **Per-user `$TMPDIR`**: would isolate tools to a user-scoped scratch
+  area, but requires application/agent cooperation (set `TMPDIR`
+  before invoking forge etc.). Worth considering as a separate
+  initiative; doesn't replace Layer 1.
+- **Tightening `/var/tmp` from the 30 d default**: `/var/tmp` is
+  designed for longer-lived scratch (survives reboot). Leave at
+  upstream defaults.
 
-<!-- codex-review-status: finalized -->
+<!-- codex-review-status: pending -->
