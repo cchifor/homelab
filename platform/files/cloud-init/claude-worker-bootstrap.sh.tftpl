@@ -92,19 +92,116 @@ done
 
 # Companion helper for a GitHub Actions view (typical use: a tmux pane running
 # `watch -tc -n 15 gh-actions-fleet` below gh-dash in the github window).
-# Compact output — just a status icon + workflow name, color-coded.
-# Edit the REPOS array in-place to add more.
-# /tmp leak backstop: pattern-scoped daily cleanup of known test-residue dirs.
-# Skipped patterns like claude-*, gh-cli-cache, tmux-*, .X11-unix, systemd-private-*
-# are untouched. Triggered by systemd-tmpfiles-clean.timer (already enabled by
-# default systemd). The 1d age means dirs untouched for ≥24 h get GC'd.
-cat > /etc/tmpfiles.d/clean-test-residue.conf <<'EOF'
-# Purge known test-leak patterns from /tmp nightly. Pattern-scoped.
-d /tmp/forge-*      1777 root root 1d  -
-d /tmp/forge-dry-*  1777 root root 1d  -
-d /tmp/pytest-*     1777 root root 1d  -
-d /tmp/snap_*       1777 root root 1d  -
+# -----------------------------------------------------------------------------
+# /tmp hygiene — generic, not pattern-enumerated.
+#
+# Why: per the 2026-05-23 incident, /tmp/forge-dry-* leaked 17 GB and filled
+# root. The earlier per-pattern guard here (`d /tmp/forge-dry-* 1d`) was
+# semantically wrong — the `d` type cleans CONTENTS inside matching dirs, not
+# the dirs themselves. It also wouldn't catch tomorrow's leak under a
+# different name. Replaced with a generic 4-layer defense (see plans/
+# 2026-05-24-claude-worker-tmp-cleanup-plan.md):
+#
+#   1. /etc/tmpfiles.d/00-tmp-retention.conf  — 8h aging on /tmp contents,
+#      with explicit `x` exclusions for IPC/runtime sockets (tmux, ssh,
+#      X11, systemd-private). Pattern-agnostic.
+#   2. systemd-tmpfiles-clean.timer drop-in — hourly cadence (default
+#      is daily; too slow for the observed ~52 GB/day burst rate).
+#   3. /tmp bind-mounted onto /workspace/.tmp via /etc/fstab — moves /tmp
+#      off the 31 GB root onto the 47 GB workspace volume. nodev+nosuid
+#      hardens the world-writable persistent scratch.
+#   4. /etc/tmpfiles.d/zz-tmp-keep.conf — operator-editable excludes for
+#      paths to preserve regardless of age. Written once, never
+#      overwritten by re-runs.
+#
+# All idempotent (cmp -s + install; fstab line gated on grep -q; tmpfiles
+# files re-written only on content change). Stale clean-test-residue.conf
+# is removed.
+# -----------------------------------------------------------------------------
+
+rm -f /etc/tmpfiles.d/clean-test-residue.conf
+
+mkdir -p /etc/tmpfiles.d /etc/systemd/system/systemd-tmpfiles-clean.timer.d
+
+# Layer 1: /etc/tmpfiles.d/00-tmp-retention.conf
+_tmp_retention_new=$(mktemp)
+cat > "$_tmp_retention_new" <<'EOF'
+# Generic /tmp hygiene. Anything under /tmp not modified in 8 h is fair
+# game for systemd-tmpfiles-clean. Pattern-agnostic — no per-tool list.
+# /var/tmp keeps the system default (30 d) elsewhere; this rule is /tmp-only.
+
+# Preserve IPC/runtime sockets regardless of mtime.
+x /tmp/.X11-unix
+x /tmp/.ICE-unix
+x /tmp/.font-unix
+x /tmp/.Test-unix
+x /tmp/.XIM-unix
+x /tmp/systemd-private-*
+x /tmp/tmux-*
+x /tmp/ssh-*
+
+# Aggressive aging on the rest.
+d /tmp 1777 root root 8h
 EOF
+if ! cmp -s "$_tmp_retention_new" /etc/tmpfiles.d/00-tmp-retention.conf 2>/dev/null; then
+  install -m 0644 -o root -g root "$_tmp_retention_new" /etc/tmpfiles.d/00-tmp-retention.conf
+fi
+rm -f "$_tmp_retention_new"
+
+# Layer 2: hourly drop-in for systemd-tmpfiles-clean.timer
+_timer_dropin_new=$(mktemp)
+cat > "$_timer_dropin_new" <<'EOF'
+[Timer]
+# Override upstream's daily cadence. /tmp can fill faster than that on
+# these workers (observed ~52 GB/day under forge-dry workload).
+OnBootSec=
+OnUnitActiveSec=
+OnCalendar=hourly
+EOF
+if ! cmp -s "$_timer_dropin_new" /etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf 2>/dev/null; then
+  install -m 0644 -o root -g root "$_timer_dropin_new" /etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf
+  systemctl daemon-reload
+fi
+rm -f "$_timer_dropin_new"
+systemctl enable --now systemd-tmpfiles-clean.timer >/dev/null 2>&1 || true
+
+# Layer 4: operator-editable excludes (write only if absent so edits survive)
+if [ ! -f /etc/tmpfiles.d/zz-tmp-keep.conf ]; then
+  cat > /etc/tmpfiles.d/zz-tmp-keep.conf <<'EOF'
+# Operator-editable exclusions. Anything listed here is excluded from
+# /tmp cleanup regardless of age. Use sparingly — /tmp is by convention
+# ephemeral; long-lived scratch belongs under /workspace/$USER/ instead.
+# "zz-" prefix ensures these rules load after 00-tmp-retention.conf.
+#
+# Examples (uncomment to use):
+# x /tmp/rust-repro
+# x /tmp/mutmut-pr-gate
+EOF
+  chmod 0644 /etc/tmpfiles.d/zz-tmp-keep.conf
+fi
+
+# Layer 3: bind-mount /tmp onto /workspace/.tmp (idempotent).
+# Assumes /workspace is already mounted by an earlier bootstrap section.
+mkdir -p /workspace/.tmp
+chmod 1777 /workspace/.tmp
+chown root:root /workspace/.tmp
+if ! grep -qE '^/workspace/\.tmp[[:space:]]+/tmp[[:space:]]' /etc/fstab; then
+  printf '/workspace/.tmp\t/tmp\tnone\tbind,nodev,nosuid,nofail,x-systemd.requires=/workspace\t0\t0\n' >> /etc/fstab
+  systemctl daemon-reload
+fi
+# First-time live swap: only if /tmp is not already bound to /workspace/.tmp.
+if ! findmnt -n /tmp 2>/dev/null | grep -q '/workspace/\.tmp'; then
+  # Atomic: rename existing /tmp out of the way, create fresh, mount bind.
+  # Open file handles in /tmp.preswap stay valid against the renamed inode
+  # via /proc/PID/cwd or open fds, but no NEW lookups via /tmp/... resolve
+  # there. Plan §"One-shot apply" step 5 handles reclaim of /tmp.preswap.
+  if [ ! -d /tmp.preswap ]; then
+    mv /tmp /tmp.preswap
+    mkdir -p /tmp
+    chmod 1777 /tmp
+  fi
+  mount /tmp 2>/dev/null || mount -o bind,nodev,nosuid /workspace/.tmp /tmp
+fi
 
 cat > /usr/local/bin/gh-actions-fleet <<'EOF'
 #!/usr/bin/env bash
