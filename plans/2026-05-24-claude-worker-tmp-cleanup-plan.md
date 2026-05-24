@@ -361,4 +361,4 @@ across the apply. Same trade-off accepted on 2026-05-22.
   designed for longer-lived scratch (survives reboot). Leave at
   upstream defaults.
 
-<!-- codex-review-status: complete -->
+<!-- codex-review-status: finalized -->
