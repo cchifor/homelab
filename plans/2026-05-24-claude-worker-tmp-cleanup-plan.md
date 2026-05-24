@@ -1,5 +1,13 @@
 # claude-worker /tmp cleanup — generic /tmp hygiene, not per-tool patches
 
+## Codex Review
+
+- The plan has the right system-layer direction, but the generic 12 h `/tmp` aging is too broad without explicit exclusions for active IPC/runtime paths such as `tmux-*`, `ssh-*`, `.X11-unix`, and `systemd-private-*`.
+- The live bind-mount migration has a correctness bug: old root-fs `/tmp` contents become hidden after the bind and will not be cleaned by tmpfiles, so root space may remain consumed.
+- The Prometheus coverage claim is not supported by the repo: node-exporter appears to cover the rdxa k3s hosts, while Incus VM disk metrics for `192.168.0.141..144` need an explicit scrape/exporter path.
+- `/workspace` is already shared with Docker/containerd and agent data, so moving `/tmp` there trades root exhaustion for workspace exhaustion unless the rollout reserves capacity and verifies mount options.
+- Verification needs to be tightened for Debian 12/systemd 252 behavior, full tmpfiles config loading, reboot persistence, Helm rendering, and alert rows for the actual VM filesystems.
+
 ## Context
 
 `claude-worker-1` hit 31 GB root fs at 100% full on 2026-05-23. The proximal
@@ -49,6 +57,8 @@ live for ≥1 day on root can survive a moderate burst. Two design knobs:
   in-flight hour. Tightening to `6 h` halves that. `24 h` is too lax
   for this workload.
 
+<!-- codex: This capacity math treats `/workspace` as mostly available, but the bootstrap already relocates Docker and containerd there. Add a reserve calculation for Docker/containerd/agent data or the plan can simply move the outage mode from root-full to workspace-full. -->
+
 This plan uses **`/tmp` on `/workspace` + `12 h` retention + hourly
 cleanup tick**, with monitoring as the safety net. If the burst rate
 ever exceeds ~24 GB/h sustained, no system-layer change saves us — that
@@ -81,6 +91,8 @@ The `d` type with `12h` age tells `systemd-tmpfiles --clean` to:
 - Remove empty parent dirs in `/tmp` afterward (this is what eventually
   reaps `forge-dry-XXX/` once its contents are aged out).
 - Preserve `/tmp` itself.
+
+<!-- codex: A generic 12 h sweep can remove active-but-old IPC/runtime paths such as `/tmp/tmux-*`, `/tmp/ssh-*`, `.X11-unix`, and `systemd-private-*`; the old rule explicitly avoided some of these. Add system/runtime exclusions before claiming no service disruption, especially because tmux sockets are central to these workers. -->
 
 This is the canonical Linux mechanism. No custom script. No per-tool
 patterns.
@@ -128,6 +140,8 @@ Wire it via `/etc/fstab`:
 ```
 /workspace/.tmp  /tmp  none  bind,nofail,x-systemd.requires=/workspace  0  0
 ```
+
+<!-- codex: This is a world-writable persistent scratch mount, so add and verify at least `nodev,nosuid` unless there is a concrete compatibility reason not to. Also verify the systemd ordering actually produces the desired `After=/Requires=` behavior on reboot, not only during the first live mount. -->
 
 - `nofail` so a missing `/workspace` doesn't drop the boot into
   emergency mode.
@@ -197,6 +211,8 @@ including the rdxa hosts AND the claude-worker VMs (per the recent
 "rdxa hosts" Incus-Fleet panel work). 15 m smoothing avoids paging on
 brief I/O spikes.
 
+<!-- codex: The repo evidence only shows node-exporter coverage for the rdxa k3s hosts and Incus metrics scraping on `:8443`; it does not show node-exporter targets for the claude-worker VMs at `192.168.0.141..144`. Either install/scrape node-exporter in the VMs or make VM-local disk checks explicit, otherwise Layer 5 misses the failure this plan is meant to catch. -->
+
 ## One-shot apply across the four VMs (live migration)
 
 After the bootstrap-template change is committed, do NOT trigger a full
@@ -224,6 +240,8 @@ After the bootstrap-template change is committed, do NOT trigger a full
    manually once; observe what it deletes.
 9. **Layer 5**: apply the `PrometheusRule` via kustomize/helm (same
    path as the rdxa-fleet dashboard work). One commit; cluster-wide.
+
+<!-- codex: The shadowed root-fs `/tmp` contents will not be cleaned by tmpfiles once `/tmp` is bound to `/workspace/.tmp`; they remain charged to `/` until explicitly cleaned before the bind or via a careful unbind-and-delete step. `lsof` is not installed by the current bootstrap, `lsof /tmp` is not a recursive open-file audit, and `cp -a /tmp/.` can fail on sockets/FIFOs under `set -e`. -->
 
 Total <2 min per VM; no service disruption.
 
@@ -302,6 +320,8 @@ the apply. Same trade-off accepted on 2026-05-22.
    mode, or owner. `cmp -s` guard skips redundant writes so mtime is
    stable in practice.
 
+<!-- codex: Debian 12/systemd 252 may not support the proposed `systemd-tmpfiles --dry-run`, and the one-shot sanity sweep passes only `00-tmp-retention.conf`, bypassing `zz-tmp-keep.conf` exclusions. Add `systemd-tmpfiles --cat-config`/real sentinel tests, `findmnt -no OPTIONS /tmp`, a reboot persistence check, `helm template`/PrometheusRule validation, and explicit alert query rows for `192.168.0.141..144`. -->
+
 ## Out of scope
 
 - **Fixing forge to clean up its dry-runs**: upstream concern. This
@@ -320,4 +340,4 @@ the apply. Same trade-off accepted on 2026-05-22.
   designed for longer-lived scratch (survives reboot). Leave at
   upstream defaults.
 
-<!-- codex-review-status: pending -->
+<!-- codex-review-status: complete -->
