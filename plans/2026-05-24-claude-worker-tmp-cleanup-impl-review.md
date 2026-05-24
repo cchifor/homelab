@@ -1,6 +1,6 @@
 # Implementation review — claude-worker-tmp-cleanup — round 1
 
-<!-- codex-impl-review-status: complete -->
+<!-- codex-impl-review-status: finalized -->
 
 ## Findings
 
