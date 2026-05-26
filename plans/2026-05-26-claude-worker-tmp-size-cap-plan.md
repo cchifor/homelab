@@ -1,13 +1,5 @@
 # claude-worker /tmp — hard size cap + LRU eviction (replaces time-only cleanup)
 
-## Codex Review
-
-- The design is directionally sound, but a sparse loopback image is not full capacity isolation: `/tmp` is capped logically, while `/workspace` backing-space exhaustion can still cause loop/ext4 I/O failures.
-- The highest security risk is placing a root-mounted ext4 image directly under the currently writable `/workspace`; an unprivileged worker can potentially replace what root later mounts.
-- The eviction watcher needs safety rails before implementation: mount-source assertion, `flock`, active-open-file protection, and robust parsing/testing of tmpfiles exclusions.
-- Boot and migration assumptions need tightening around current bootstrap ordering, `nofail`, fsck ordering, and `e2fsck` being offline-only.
-- Verification should add backing-filesystem checks, non-root fill tests, reboot/failure-mode tests, restic/snapshot impact, and active-writer eviction tests.
-
 ## Context
 
 The 2026-05-24 fix (PR #1, merged) put `/tmp` on a **bind mount onto `/workspace/.tmp`** and added `systemd-tmpfiles` 8 h aging via an hourly timer. That works against the *steady-state* form of the leak — but it has three remaining sharp edges:
@@ -16,72 +8,84 @@ The 2026-05-24 fix (PR #1, merged) put `/tmp` on a **bind mount onto `/workspace
 
 2. **Migration orphans long-lived processes.** During the live migration, `mv /tmp /tmp.preswap` followed by `rm -rf /tmp.preswap` deleted the running tmux server's socket directory. The tmux server processes survived (open FDs to anonymous inodes), but every reconnect attempt sees "No such file or directory" and starts a fresh server — what the user observed as "claude-workers reset overnight." The plan flagged the risk; the procedure didn't enforce a drain.
 
-3. **`/workspace` and `/tmp` share fate.** They're the same filesystem. A bug or misconfiguration that fills `/tmp` also fills the path Docker and containerd write to, which can break k3s/pods on the host hypervisor (claude-worker VMs run claude-agent + Docker, not k3s, but the principle stands — sharing fate is bad isolation).
+3. **`/workspace` and `/tmp` share fate.** They're the same filesystem. A bug or misconfiguration that fills `/tmp` also fills the path Docker and containerd write to (which IS k3s state on the rdxa hypervisor hosts, and Docker's state inside the claude-worker VMs). Sharing fate is bad isolation.
 
 The user's proposal — "mount `/tmp` on a separate partition, watch it, evict oldest when > 60 %, like log rotation" — directly addresses all three. The system layer enforces a hard cap (writes ENOSPC when full); a size-driven watcher reacts to real pressure (not wall-clock time); and a separate filesystem isolates `/tmp` from the workspace's other tenants.
-<!-- codex: correctness (high): Sparse loopback gives a logical /tmp cap, but it does not fully isolate /workspace capacity; backing-filesystem ENOSPC can still surface as loop I/O errors and may corrupt or remount the /tmp ext4 filesystem. -->
+
+A sparse image wouldn't give true capacity isolation (writes to `/tmp` allocate backing blocks from `/workspace`, so a burst can still squeeze Docker's space). **We preallocate the image with `fallocate -l 12G`** so the 12 GB is permanently reserved on `/workspace` at install time. Backing-filesystem ENOSPC stays impossible from the `/tmp` workload after install.
 
 ### Constraints driving the design choice
 
 - **No Incus instance reconfiguration.** The VMs have a 31 GB root disk and a 47 GB data disk (already mounted on `/workspace`). Adding a third disk would require Incus VM reconfig + reboot per VM. Out of scope; we work within the existing layout.
 - **No tmpfs.** RAM is 6 GiB per VM, of which ~2-3 GiB is already in use by claude-agent + Docker + ttyd + tmux + the bootstrap respawn loops. A tmpfs of any useful size would compete with that workload.
 - **Per-VM consistency.** All four claude-worker VMs must end up identically configured. Bootstrap template is the source of truth.
-<!-- codex: integration (high): In the current template, the /tmp hygiene block appears before the code that formats and mounts /workspace; replacing it in place will fail on fresh/rebuilt VMs unless the /workspace setup is moved earlier or split into a prelude. -->
+- **Bootstrap ordering bug to fix.** The current `/tmp` hygiene block (lines 96-200 of `claude-worker-bootstrap.sh.tftpl`) runs BEFORE the `/workspace` mount logic at line 262. On a fresh VM this would hard-fail at the new `mountpoint -q /workspace` precondition. The existing VMs got away with it because the block was applied via SSH push, not first-boot. **This plan moves the /tmp block to after the /workspace mount logic** (right after Section 1's mount completes, before Section 2 Docker setup at line 401).
 
 ### Why a loopback file (not a partition split)
 
-We get the **isolation properties of a separate filesystem** by carving a sparse loopback image out of `/workspace`:
+We get the **isolation properties of a separate filesystem** by carving a preallocated loopback image out of `/workspace`:
 
 ```
-/workspace/.tmp.img         ← sparse 12 GB ext4 image
-   ↓ mount loop
-/tmp                        ← capped, isolated, evictable
+/workspace/.tmp/         ← directory, root:root, 0700 (hijack-resistant)
+   └── img               ← preallocated 12 GiB ext4 image, root:root, 0600
+        ↓ mount loop
+       /tmp              ← capped, isolated, evictable
 ```
-<!-- codex: security (high): /workspace is currently chowned/chmodded as writable by claude-agent/c4 in the bootstrap, so /workspace/.tmp.img can be renamed or replaced unless the parent path is protected; root would later mount a user-controlled ext4 image, which is kernel attack surface. -->
 
 - No disk repartitioning (which would force VM downtime and is error-prone on Incus VMs).
-- Hard cap on `/tmp` size (12 GB; rest of `/workspace` is shielded).
-<!-- codex: correctness (high): This shielding is only partial with a sparse image: /tmp can still consume up to 12 GB of /workspace as blocks are allocated, and Docker/containerd can consume backing space that /tmp later needs. Preallocate with fallocate if the 12 GB must be reserved. -->
-- Resize in place via `truncate -s NEW_SIZE` + `e2fsck` + `resize2fs` (online if the kernel supports it; offline otherwise — a few seconds).
-<!-- codex: correctness (medium): The resize recipe mixes online and offline operations. e2fsck must not run on a mounted image; online ext4 grow is truncate/fallocate plus resize2fs only, while shrink requires unmount, fsck, resize2fs, then truncation. -->
+- Hard cap on `/tmp` size (12 GiB; rest of `/workspace` is shielded).
+- Reserved on disk at install (`fallocate`), not sparse — `/workspace` cannot back-pressure `/tmp` after install.
+- The PARENT DIRECTORY of the image is `0700 root:root`. The image file is `0600 root:root`. `/workspace` itself is `claude-agent:c4 g+rws+x` (group-writable by `c4`), but neither claude-agent nor c4 can traverse into `/workspace/.tmp/` or replace the image inode. The image kernel-mount path is not user-controlled.
 - Surfaces as a separate device in `df`, `findmnt`, Prometheus node-exporter — easy to monitor.
 
 ### Why 12 GB (and how to revisit)
 
 Capacity math from the 2026-05-23 incident: forge dry-runs produced ~52 GB/day in bursts, ~2 GB/h average. 12 GB covers ~6 h of average production before hitting the cap. Once the cap is reached:
 
-- The bursting tool sees `ENOSPC` on the next write — a clean failure, surfaced in logs, with no host-level impact.
-- The watcher (see Approach §2) drops `/tmp` usage back to ~50 % within 5 minutes.
-<!-- codex: edge-case (medium): At the stated 25 GB/h burst rate, a 5-minute interval is roughly 2.1 GB of growth, and a single large write can still hit ENOSPC before eviction. Treat ENOSPC as the designed safety valve, not something the watcher always prevents. -->
+- The bursting tool sees `ENOSPC` on the next write — a clean failure, surfaced in logs, with no host-level impact. **`ENOSPC` is the designed safety valve**, not something the watcher always prevents — at 25 GB/h burst, a 5-min watcher interval is ~2 GB of growth, and a single large write can ENOSPC between ticks.
+- The watcher (Approach §2) drops `/tmp` usage back to ~50 % within minutes of the high-water threshold.
 
 If `/tmp` regularly approaches the cap in steady state, that's the signal to raise it (or to fix the upstream tool). 12 GB is the *defensive* default; 4 GB or 25 GB are valid variations on the same design.
 
 ## Approach
 
-Three layers, in order of how aggressively they react:
+Three layers, in order of how aggressively they react.
 
 ### 1. Hard-capped loopback `/tmp`
 
-Bootstrap creates `/workspace/.tmp.img` (sparse, 12 GB, ext4) and mounts it at `/tmp` via fstab:
+Bootstrap creates `/workspace/.tmp/img` (preallocated, 12 GiB, ext4) and mounts it at `/tmp` via fstab:
 
 ```
 # /etc/fstab (managed by bootstrap)
-/workspace/.tmp.img  /tmp  ext4  loop,nodev,nosuid,nofail,x-systemd.requires=/workspace  0  2
+/workspace/.tmp/img  /tmp  ext4  loop,nodev,nosuid,nofail,x-systemd.requires=/workspace  0  0
 ```
 
 - `loop` — kernel loopback driver (built in to Debian 12).
-- `nodev,nosuid` — same hardening as the bind-mount version.
-- `nofail,x-systemd.requires=/workspace` — `/workspace` must be mounted first; missing image doesn't drop boot into emergency mode.
-<!-- codex: integration (medium): nofail avoids emergency mode but can silently degrade to root-backed /tmp if the image or /workspace is unavailable; add a boot-time health check that fails loudly when findmnt/losetup do not match the intended backing image. -->
-- The `2` in the fsck field — checked after the root fs on boot, fast.
-<!-- codex: correctness (medium): passno=2 for a regular file-backed loop image depends on systemd-fsck ordering after /workspace is mounted; verify the generated units on Debian 12. Manual mount during migration will not perform this fsck. -->
+- `nodev,nosuid` — defense in depth on a world-writable persistent scratch mount.
+- `nofail` — missing image doesn't drop boot into emergency mode.
+- `x-systemd.requires=/workspace` — `/workspace` must be mounted first; systemd's fstab generator turns this into an `After=`/`Requires=` edge.
+- `passno=0` — **skip boot-time fsck**. Manual fsck-after-mount would be unsafe (ext4 is online), and boot ordering between the loop file and the systemd-fsck unit on a file-backed mount is fragile on Debian 12. The fs is ephemeral anyway — corruption recovery is "delete the image and let bootstrap recreate it".
 
-Image is created once (idempotent: only `mkfs.ext4` if blank). The bind-mount-on-`/workspace/.tmp` from the previous plan is **removed and superseded**.
-<!-- codex: edge-case (high): Idempotency must validate more than file existence/size: confirm the image is not mounted before mkfs, TYPE=ext4, expected label/UUID, root-only ownership/mode, and clean fs state. A partial rerun with mkfs.ext4 -F against the live image would destroy /tmp. -->
+**Idempotent image creation** — the bootstrap goes through ALL of the following checks; any failure causes recreation (only when `/tmp` is NOT currently mounted from the image):
 
-### 2. Size-driven eviction watcher (the "log rotation" idea)
+1. File exists at `/workspace/.tmp/img`.
+2. Apparent size is exactly the expected `IMG_SIZE` (12 GiB).
+3. Allocated blocks ≈ size (i.e. preallocated, not sparse). Verify via `du -B1`.
+4. `blkid TYPE=ext4` reports ext4.
+5. Owner `root:root`, mode `0600`.
+6. Parent `/workspace/.tmp/` is `root:root 0700`.
 
-A small shell script lives at `/usr/local/sbin/tmp-evict`. A systemd timer fires it every 5 minutes:
+If any check fails AND the image is not currently mounted, the bootstrap re-creates: remove → `install -d -m 0700 -o root -g root /workspace/.tmp` → `fallocate -l 12G /workspace/.tmp/img` → `chmod 0600 /workspace/.tmp/img` → `mkfs.ext4 -m 0 -F -L workspace-tmp /workspace/.tmp/img` → done. **`-m 0` sets zero reserved blocks** so the full 12 GiB is usable by non-root (sudo-only tests would otherwise hide non-root ENOSPC).
+
+If the image IS currently mounted but fails a check (e.g. wrong owner), the bootstrap logs the discrepancy and continues — it will not recreate a live image (that would destroy `/tmp`).
+
+**Post-mount health check**: after mounting `/tmp`, the bootstrap asserts `losetup -no BACK-FILE "$(findmnt -no SOURCE /tmp)"` equals `/workspace/.tmp/img`. Mismatch → fail loudly. This protects against the `nofail` degraded-mode case where `/tmp` silently stays on the root fs.
+
+The bind-mount-on-`/workspace/.tmp` from the 2026-05-24 PR is **removed and superseded**.
+
+### 2. Size-driven eviction watcher
+
+A shell script lives at `/usr/local/sbin/tmp-evict`. A systemd timer fires it every 5 minutes:
 
 ```
 # /etc/systemd/system/tmp-evict.timer
@@ -95,125 +99,161 @@ AccuracySec=30s
 Type=oneshot
 ExecStart=/usr/local/sbin/tmp-evict
 ```
-<!-- codex: integration (medium): The service should assert that /tmp is the intended loop mount before deleting anything; otherwise a degraded boot can make tmp-evict clean the root filesystem's /tmp. -->
 
-The script:
+**Service-side safety rails** (codified in the script's preamble):
 
-1. Reads `df --output=pcent /tmp` to get current usage percentage.
-2. If `< 60`, exits 0 (no work).
-3. If `>= 60`, lists immediate children of `/tmp` (depth-1), excluding IPC/runtime paths (same `x` patterns as before: `.X11-unix`, `tmux-*`, `ssh-*`, `systemd-private-*`, etc., plus any user-listed paths from `/etc/tmpfiles.d/zz-tmp-keep.conf`).
-<!-- codex: security (medium): IPC exclusion completeness and tmpfiles parsing are underspecified. Include common dbus/pulse/gpg-agent/Wayland/.X*-unix/tmux/ssh/systemd-private cases as explicit tests, and preserve tmpfiles glob/comment semantics instead of naive whitespace splitting. -->
-4. Sorts the remaining entries by **mtime ascending** (oldest first).
-<!-- codex: correctness (high): Top-level directory mtime is not reliable LRU for active work; modifying files inside an existing directory does not update the parent directory mtime, so the watcher can delete active long-running scratch dirs. Check open files and/or recursive newest mtime before deletion. -->
-5. Deletes entries in that order until usage drops below **50 %** (5-point hysteresis — avoids thrashing if eviction lands us back at 59 %).
-<!-- codex: edge-case (medium): Add flock around tmp-evict. systemd will not normally start the same active oneshot twice, but manual runs and the hourly tmpfiles cleaner can overlap and race deletion/logging. -->
-<!-- codex: correctness (low): 60% high and 50% low is 10 percentage points of hysteresis, not 5. -->
-6. Logs each deletion to stdout (captured by journald, visible via `journalctl -u tmp-evict.service`).
-7. If we delete every non-excluded entry and `/tmp` is *still* above 50 %, logs an error and exits non-zero — this is the operator-visible signal that the cap is too small for the workload OR the IPC exclusion list is too aggressive.
+- **`flock -n /run/tmp-evict.lock`** at entry. The script is also runnable manually; the lock prevents races with concurrent invocations or with `systemd-tmpfiles-clean.service` if it overlaps an eviction.
+- **Mount assertion**: `findmnt -no SOURCE /tmp` must equal `/dev/loopN` and `losetup -no BACK-FILE` of that loopN must equal `/workspace/.tmp/img`. **If `/tmp` is on the root fs (degraded mode), the script bails with an error and a journal entry — DOES NOT proceed to delete anything.**
+- **Effective tmpfiles excludes parsed via `systemd-tmpfiles --cat-config`**, not via naive whitespace splitting of conf files. This picks up the upstream `tmp.conf` excludes (`.X11-unix`, `systemd-private-%b-*`, etc.) AND our `00-tmp-retention.conf` + `zz-tmp-keep.conf` rules, AND respects tmpfiles globs/comments.
 
-Hysteresis specifics:
-- High-water mark: **60 %** — triggers eviction.
-- Low-water mark: **50 %** — stop evicting once we cross it on the way down.
-- Together: each eviction run frees at least 10 % of `/tmp` capacity (~1.2 GB at the 12 GB default), enough to absorb a few minutes of further burst.
-<!-- codex: edge-case (medium): If the deleted file is still open, df usage will not drop until the writer exits; the script should report open-deleted space separately instead of continuing to delete unrelated entries. -->
+**Algorithm:**
+
+1. Read `df --output=pcent /tmp` → current usage percentage.
+2. If `< 60` → exit 0.
+3. List immediate children of `/tmp` (depth-1), excluding:
+   - Anything matched by an `x` rule in the effective tmpfiles config (from step above).
+   - Hard-coded sanity list: `tmux-*`, `ssh-*`, `.X11-unix`, `.ICE-unix`, `.font-unix`, `.Test-unix`, `.XIM-unix`, `systemd-private-*`, `dbus-*`, `pulse-*`, `gpg-*`.
+4. For each remaining candidate, compute **activity score** = max of:
+   - Top-level dir mtime.
+   - **Recursive newest mtime** of any file inside (`find <dir> -type f -printf '%T@\n' | sort -n | tail -1`). Catches "old parent, fresh nested file" — the in-flight false-positive case parent-only-mtime missed in 2026-05-23.
+   - **Open-file activity**: if `fuser -m <dir>` returns any PID, treat as "active now" (highest score). `fuser` is in `psmisc` which is already installed.
+5. Sort candidates by activity score ascending (least-recent-activity first).
+6. Delete in that order. After each delete, re-read `df`. Stop when `< 50` (low water).
+7. **Open-deleted handling**: if `df` does not decrease after a delete (file was open; inode lingers until the writer exits), log the candidate with its open-PID list and skip without counting it against the eviction quota — moving to the next candidate. Bounded retry to avoid infinite loops.
+8. **Quota guard**: if we have evicted every non-excluded candidate AND `df` is still ≥ 50, exit non-zero with a clear error. Operator-visible signal that the cap is too small OR exclusions cover too much OR open-deleted dominates.
+
+Hysteresis: 60 % high, 50 % low — 10 percentage points of buffer (~1.2 GiB on a 12 GiB cap). Enough to absorb a few minutes of further burst without immediate re-trigger.
+
+Log every action via `echo "$(date -Iseconds) ${action} ${path} (...)"` — captured by journald via the service unit. Operator can audit via `journalctl -u tmp-evict.service`.
 
 ### 3. Time-based cleanup retained as a slow backstop
 
 The existing `/etc/tmpfiles.d/00-tmp-retention.conf` with `d /tmp 8h` and its `x` exclusions stays in place. It handles the *boring* case: small files no tool cleans up but no one's touching either. The size watcher handles the *interesting* case: bursts of large dirs. Together they cover both shapes of leak with overlapping defense.
 
+### Bootstrap-template-level changes outside the hygiene block
+
+Two changes elsewhere in the template + one terraform change:
+
+- **Move the hygiene block** from line ~96 (currently before `/workspace` mount logic) to right after Section 1's `/workspace` mount logic completes (around line 395, before Section 2 Docker setup). This fixes the ordering bug — `mountpoint -q /workspace` precondition now passes on fresh boot.
+- **Restic exclude**: the bootstrap installs `restic-backup.service` which runs `restic backup ... /workspace ...` daily (line 985). Add `--exclude /workspace/.tmp` to that ExecStart so the 12 GiB image isn't scanned/backed up every night.
+- **Terraform: change the bootstrap upload destination**. `platform/incus.tf:210` currently uploads `claude-worker-bootstrap.sh` to `/tmp/...`. A full capped `/tmp` would block bootstrap re-runs (chicken-and-egg). Change destination to `/root/claude-worker-bootstrap.sh`. Kubeconfig fan-out at `incus.tf:271,276` is small (a few KB), tolerates a tight `/tmp` — leave those at `/tmp` to minimize blast radius of this change.
+
 ### Migration procedure (avoids yesterday's tmux orphan)
 
-Per VM:
+A single migration script handles the live cutover per VM:
 
-1. **Quiesce processes that hold `/tmp` open** (the missing step from yesterday):
-   - `pkill -TERM -f 'while true; do.*sleep 0\.5'` — the bootstrap respawn loops.
-   - `pkill -TERM -f '^tmux: server'` — the tmux servers themselves.
-   - `pkill -TERM -f '^ttyd '` — the in-browser shell server (its child `tmux new-session -A` will fail; it'll respawn cleanly on next browser connect).
-   - Wait 5 s for processes to exit (they're SIGTERM-friendly).
-   - `lsof /tmp 2>/dev/null | tail -n +2` — if anything is still open, fall back to `pkill -KILL -f '<that match>'` (operator decides per-VM).
-<!-- codex: integration (medium): These pkill patterns are broad and process-string based; prefer stopping ttyd.service plus known dashboard/session launchers, then verify with lsof/fuser. Also lsof is not installed by the current base package list. -->
-2. **Unmount the existing bind**: `umount /tmp`.
-<!-- codex: edge-case (medium): Treat umount failure as a hard stop. Continuing after a busy /tmp leaves ambiguous state and can mask the exact tmux-orphan class this migration is trying to avoid. -->
-3. **Stage the loopback**: `truncate -s 12G /workspace/.tmp.img` (sparse — instant), `mkfs.ext4 -F /workspace/.tmp.img` (~5 s).
-<!-- codex: correctness (medium): mkfs.ext4 defaults to 5% reserved blocks; for /tmp that wastes about 600 MB and makes non-root workloads hit ENOSPC earlier than sudo-based tests. Use mkfs.ext4 -m 0 or tune2fs -m 0 if the full cap should be usable. -->
-4. **Update fstab**: replace the old `/workspace/.tmp  /tmp  none  bind,...` line with the new `/workspace/.tmp.img  /tmp  ext4  loop,...` line. Reuse `cmp -s + install` pattern.
-<!-- codex: edge-case (low): The replacement should remove both old bind lines and any stale prior image lines before appending; grep-only addition can leave duplicate /tmp fstab entries after a failed attempt or option change. -->
-5. **`systemctl daemon-reload` + `mount /tmp`** — verifies mount + Wants ordering.
-6. **Install watcher + timer**: `tmp-evict` script + `.timer`/`.service` units, `systemctl daemon-reload && systemctl enable --now tmp-evict.timer`.
-7. **Re-run the bootstrap section** that sets up tmux + ttyd (or just `systemctl restart` the ttyd service if there is one) so the dashboards come back.
-8. **Sanity**: `df /tmp` shows 12 GB, `findmnt /tmp` shows `/workspace/.tmp.img`, `systemctl list-timers tmp-evict.timer` shows next trigger.
+1. **Pre-flight assertions**:
+   - `df /workspace` has at least 13 GiB available (12 for image + 1 GiB margin).
+   - `mountpoint -q /workspace` succeeds.
+   - Document what's in `/tmp` for the operator: `du -sh /tmp/*`.
+2. **Stop services that hold `/tmp` open**:
+   - `systemctl stop ttyd.service` (named systemd service — clean stop). After stop, no `tmux new-session -A -s main` clients are running.
+   - `systemctl stop restic-backup.service` if active (defensive; the daily timer might be mid-run).
+   - **Hard stop on failure**: if any service refuses to stop in 10s, abort the migration and surface for operator handling.
+3. **Quiesce the tmux server** (separately, since it's not a systemd service in this setup):
+   - `tmux kill-server 2>/dev/null || true` — cleanly closes the orphan-prone server. Bootstrap respawn loops (children of `tmux new-session`) exit when their parent dies.
+   - `fuser -mk /tmp 2>&1` lists remaining holders. Anything still open after this is the operator's call (rare).
+4. **Unmount the existing bind**: `umount /tmp`. **Hard stop on failure** — busy `/tmp` masks the tmux-orphan class we're trying to avoid.
+5. **Audit and remove old `/workspace/.tmp` (was the bind target)**:
+   - `du -sh /workspace/.tmp` — record content size in journal.
+   - If non-empty: operator notice in log, then `rm -rf /workspace/.tmp` (was ephemeral content; same retention contract as `/tmp` itself).
+6. **Stage the loopback**:
+   - `install -d -m 0700 -o root -g root /workspace/.tmp`
+   - `fallocate -l 12G /workspace/.tmp/img`
+   - `chmod 0600 /workspace/.tmp/img`
+   - `mkfs.ext4 -m 0 -F -L workspace-tmp /workspace/.tmp/img` (~5 s)
+7. **Update fstab atomically**: `grep -v` filter to remove ANY pre-existing `/tmp` lines (old bind, stale image attempts), then append the new line. Use `cmp -s + install` to a temp file for the rewrite.
+8. **`systemctl daemon-reload`** so the fstab generator picks up the new entry.
+9. **`mount /tmp`** + **health-check assertion**: `losetup -no BACK-FILE "$(findmnt -no SOURCE /tmp)"` equals `/workspace/.tmp/img`.
+10. **Install watcher + timer**: `tmp-evict` script + `.timer`/`.service` units; `systemctl daemon-reload && systemctl enable --now tmp-evict.timer`.
+11. **Restart ttyd**: `systemctl start ttyd.service`. Its child `tmux new-session -A -s main` starts a fresh tmux server in the NEW `/tmp/tmux-1000/` (on the loop image). Bootstrap-style windows reform via the existing setup.
+12. **Sanity**: `df /tmp`, `findmnt /tmp`, `losetup -j /workspace/.tmp/img`, `systemctl list-timers tmp-evict.timer`.
 
-This procedure is **scripted** and runs end-to-end. Migration completes in <15 s per VM. The drain step (1) is what prevents tmux orphaning — same root cause as yesterday's reset, fixed by enforcing it.
-
-### Old `/workspace/.tmp` directory
-
-After migration, the old bind target `/workspace/.tmp` (a directory on `/workspace`) is no longer referenced. The bootstrap removes it (`rmdir /workspace/.tmp 2>/dev/null || true`) so it doesn't accumulate stale state.
-<!-- codex: edge-case (medium): rmdir silently leaves non-empty stale data behind; the migration needs an explicit du/audit/removal step for old /workspace/.tmp contents, or the previous leak residue remains charged to /workspace. -->
+The drain step (2-3) is what prevents the tmux orphan class. Migration completes in ~10-20 s per VM.
 
 ## Critical files
 
-- `platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl` — REPLACE the bind-mount block (added in commit `551f8d4`, hardened in `74736e3`) with:
-  1. Drain step (quiesce processes if `/tmp` is already a bind — first-time only).
-  2. Loopback image creation (idempotent — skip if image exists with right size).
-  3. fstab line for `/workspace/.tmp.img → /tmp` (replaces bind line).
-  4. `mkdir /workspace/.tmp.img.lostandfound` rmdir of the now-unused `/workspace/.tmp`.
-<!-- codex: correctness (low): /workspace/.tmp.img is a file, so mkdir /workspace/.tmp.img.lostandfound is nonsensical as written; clarify or remove this step. -->
-  5. Install `/usr/local/sbin/tmp-evict` + `tmp-evict.{service,timer}` units.
-  6. `daemon-reload` + `enable --now tmp-evict.timer`.
-  Existing 4-layer code from the prior PR (`00-tmp-retention.conf`, `zz-tmp-keep.conf`, `systemd-tmpfiles-clean.timer` hourly drop-in) stays.
+- `platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl` — three edits:
+  1. **Move** the existing `/tmp` hygiene block (currently lines 96-200) to right after Section 1's `/workspace` mount logic completes (after line ~395).
+  2. **Replace** the block with: (a) drain → unmount → loopback create → fstab line → mount → health check, (b) tmp-evict script + units install, (c) tmpfiles retention conf + zz-tmp-keep + hourly drop-in (retained from prior PR).
+  3. **Add** `--exclude /workspace/.tmp` to the `restic backup` ExecStart in Section 11.
+- `platform/incus.tf` — change `null_resource.claude_worker_incus_bootstrap.provisioner.file.destination` from `/tmp/claude-worker-bootstrap.sh` to `/root/claude-worker-bootstrap.sh`, and update the corresponding `remote-exec` `chmod +x` + `sudo` invocation lines.
 - `<runtime only>` per-VM:
-  - `/workspace/.tmp.img` (12 GB sparse ext4 image).
+  - `/workspace/.tmp/` (dir, `0700 root:root`).
+  - `/workspace/.tmp/img` (12 GiB preallocated ext4, `0600 root:root`).
   - `/etc/fstab` line replaced.
-  - `/usr/local/sbin/tmp-evict` (executable shell script).
-  - `/etc/systemd/system/tmp-evict.service` + `tmp-evict.timer`.
-  - Old `/workspace/.tmp` directory removed.
-<!-- codex: integration (medium): Existing Terraform provisioners upload the bootstrap script to /tmp; a full capped /tmp can block future bootstrap runs before tmp-evict can help. Stage the script under /workspace or /var/tmp instead. -->
-<!-- codex: integration (medium): The current restic job backs up /workspace and does not exclude /workspace/.tmp.img; ephemeral tmp churn will be scanned/backed up unless the backup unit and any host snapshot policy explicitly exclude or accept it. -->
+  - `/usr/local/sbin/tmp-evict` (`0755 root:root`).
+  - `/etc/systemd/system/tmp-evict.{service,timer}` (`0644 root:root`).
+  - Old `/workspace/.tmp` directory contents removed.
 
 ## Verification
 
-1. **Loopback mount on each VM**:
-   - `findmnt /tmp` → source `/workspace/.tmp.img`, fstype `ext4`, options include `loop,nodev,nosuid`.
-<!-- codex: verification (low): findmnt may show /dev/loopN as SOURCE; add losetup -j /workspace/.tmp.img or losetup -no BACK-FILE "$(findmnt -no SOURCE /tmp)" to prove the backing file. -->
-   - `df -h /tmp` → 12 GB total.
-   - `stat /workspace/.tmp.img` → size 12 GiB (apparent), much less than 12 GiB allocated until used.
-<!-- codex: verification (low): stat alone is ambiguous for sparse allocation; use du -h/du -B1 plus stat size/blocks so apparent size and allocated backing blocks are both checked. -->
-2. **Hard cap test** (on one VM, controlled):
-   - `sudo fallocate -l 11G /tmp/ballast` — succeeds.
-<!-- codex: verification (low): Also run a smaller fill/write test as c4 or claude-agent, because sudo can consume ext4 reserved blocks and masks non-root ENOSPC behavior. -->
-   - `sudo fallocate -l 2G /tmp/overflow` — **expected to fail** with `No space left on device`. Confirms ENOSPC surfaces, doesn't propagate to `/workspace`.
-<!-- codex: verification (medium): This must also check df/du on /workspace and dmesg/journal for loop/ext4 I/O errors; with sparse backing, backing-filesystem ENOSPC is a different failure mode than guest /tmp ENOSPC. -->
-   - `rm /tmp/ballast` — cleanup.
+1. **Loopback mount & backing-file verification on each VM**:
+   - `findmnt /tmp` shows fstype `ext4`, source `/dev/loopN`, options include `loop,nodev,nosuid`.
+   - `losetup -no BACK-FILE "$(findmnt -no SOURCE /tmp)"` equals `/workspace/.tmp/img`.
+   - `df -h /tmp` shows ~12 GiB total.
+   - `stat -c '%a %U %G' /workspace/.tmp` → `700 root root`.
+   - `stat -c '%a %U %G' /workspace/.tmp/img` → `600 root root`.
+   - `du -B1 /workspace/.tmp/img` ≈ 12 GiB (preallocated, not sparse).
+   - `blkid /workspace/.tmp/img` shows `TYPE="ext4"` and `LABEL="workspace-tmp"`.
+
+2. **Hard cap test** (controlled, on `claude-worker-1`):
+   - `df /workspace` baseline recorded.
+   - As `c4` (NOT sudo, to test non-root ENOSPC): `dd if=/dev/zero of=/tmp/non-root-fill bs=1M count=11500 status=progress` — succeeds.
+   - As `c4`: `dd if=/dev/zero of=/tmp/non-root-overflow bs=1M count=1500 status=progress` — **fails with `No space left on device`**.
+   - `df /workspace` afterwards: unchanged from baseline (loop image is preallocated → no new blocks consumed on `/workspace`).
+   - `dmesg --since '5 min ago' | grep -iE 'loop|ext4'` shows NO I/O errors.
+   - `rm /tmp/non-root-fill /tmp/non-root-overflow` — cleanup.
+
 3. **Eviction watcher boundary tests** (on `claude-worker-1`):
-   - Plant 10 sentinel dirs at staggered mtimes, total ~7 GB (well above 60 %): `for i in 1 2 3 4 5 6 7 8 9 10; do mkdir /tmp/evict-test-$i; dd if=/dev/zero of=/tmp/evict-test-$i/blob bs=1M count=700 status=none; touch -d "$i hours ago" /tmp/evict-test-$i; done`.
-<!-- codex: verification (low): 10*700MiB is about 6.8GiB, which is only ~57% of a 12GiB filesystem before ext4 overhead; increase the fixture if the test must be reliably above 60%. -->
+   - Plant sentinels totalling ~9 GiB (above 60 % of 12 GiB):
+     ```sh
+     for i in $(seq 1 12); do
+       mkdir /tmp/evict-test-$i
+       dd if=/dev/zero of=/tmp/evict-test-$i/blob bs=1M count=750 status=none
+       touch -d "$i hours ago" /tmp/evict-test-$i  # mtimes spread across 12 h
+     done
+     ```
    - Run `sudo /usr/local/sbin/tmp-evict`.
-   - Expect: oldest dirs deleted first; final `df` shows `/tmp` < 50 %; `journalctl -u tmp-evict.service -n 30` shows the deletion log.
-<!-- codex: verification (high): Add a negative test with an active writer/open fd inside an old top-level directory; this is the most likely false-positive deletion path for parent-mtime LRU. -->
-   - Confirm IPC paths NOT deleted (`/tmp/tmux-*`, `/tmp/.X11-unix`, etc. if any exist).
-   - Confirm `zz-tmp-keep.conf` entries NOT deleted (plant `/tmp/sentinel-keep` 24 h old, add `x /tmp/sentinel-keep` to `zz-tmp-keep.conf`, re-run).
-4. **Timer cadence**: `systemctl list-timers tmp-evict.timer` shows `OnCalendar=...` next trigger within 5 min. After it fires, `journalctl -u tmp-evict.service -n 5` shows clean exit on idle (no-op when `/tmp` < 60 %).
-<!-- codex: correctness (low): tmp-evict.timer uses OnBootSec/OnUnitActiveSec, not OnCalendar; list-timers will show NEXT/LEFT/LAST/PASSED/UNIT/ACTIVATES, but not an OnCalendar expression. -->
-5. **No-tmux-orphan migration**: post-migration on one VM, check that the user's tmux session is reachable on first SSH (i.e. `tmux ls` returns the bootstrap-style session, not `error connecting`). Then ssh into another VM and verify the same.
-6. **Time-based backstop still works**: `systemd-tmpfiles --cat-config | grep -E '^[dDq] /tmp'` shows `d /tmp ... 8h` is still the effective rule.
-<!-- codex: verification (low): This grep can also match Debian's q /tmp rule and does not prove effective precedence; grep specifically for /etc/tmpfiles.d/00-tmp-retention.conf's d /tmp 1777 root root 8h rule and run a sentinel aging test. -->
+   - **Expect**: oldest dirs deleted first; final `df /tmp` < 50 %; `journalctl -u tmp-evict.service -n 50` shows the deletion log; clean exit (code 0).
+   - **Active-writer negative test**: re-plant test dirs, but inside one OLD dir, leave a background process writing: `( cd /tmp/evict-test-12 && bash -c 'while true; do echo x >> active-write; sleep 1; done' ) &`. Run `tmp-evict`. Expect: that specific dir is PRESERVED (recursive newest-mtime check OR `fuser -m` detects the open writer). Cleanup: kill the background process, rerun, expect the dir to be deleted in the next sweep if old enough.
+   - **IPC exclusion test**: plant `/tmp/tmux-sentinel` with `touch -d '48 hours ago' /tmp/tmux-sentinel`. Run `tmp-evict`. Expect: preserved (matches `tmux-*` exclude).
+   - **Operator exclusion test**: plant `/tmp/sentinel-keep` 24h old + add `x /tmp/sentinel-keep` to `zz-tmp-keep.conf`. Run `tmp-evict`. Expect: preserved.
+   - **Mount-assertion test**: temporarily simulate degraded mode by `mount --move /tmp /mnt/old-tmp` (or similar — careful), then `tmp-evict` should ABORT with mount-assertion failure, leaving root-fs `/tmp` untouched.
+
+4. **Timer cadence**: `systemctl list-timers tmp-evict.timer` shows NEXT trigger within 5 min. After it fires under idle conditions, `journalctl -u tmp-evict.service -n 5` shows clean exit (`/tmp` < 60 %, no-op).
+
+5. **No-tmux-orphan migration**: post-migration on each VM, `tmux ls` (as `c4` via SSH) returns the bootstrap-style sessions list, not "error connecting". `ttyd.service` is active. Browsing to the ttyd URL attaches to a working session.
+
+6. **Time-based backstop retained**: `sudo systemd-tmpfiles --cat-config | grep -B1 '^d /tmp '` shows our `d /tmp 1777 root root 8h` rule (from `/etc/tmpfiles.d/00-tmp-retention.conf`) is the effective one (Debian's upstream `q /tmp ... -` shows as duplicate, ignored).
+
 7. **Cross-VM identity**:
-   - sha256 of `/usr/local/sbin/tmp-evict` matches across all 4 VMs.
-   - sha256 of `tmp-evict.service` + `tmp-evict.timer` matches.
-   - All 4 fstab lines reference `/workspace/.tmp.img`.
-   - All 4 `tmp-evict.timer`s are `enabled` + `active`.
-<!-- codex: verification (medium): Cross-VM checks should include image owner/mode, parent directory protections, mkfs/tune2fs parameters, loop backing file, fstab options/passno, and absence of stale bind lines. -->
-8. **24-hour soak**: T+24 h, all 4 VMs `df -h /tmp` < 60 %; `journalctl -u tmp-evict.service --since '24h ago' | grep -c 'evicted'` shows actual eviction activity if there was real load (zero is also fine if traffic was light).
-9. **Idempotency**: re-running the bootstrap template against a fixed VM yields no observable change. `cmp -s` guards skip writes; the loopback-image existence check skips re-creation; the fstab grep skips line addition.
-<!-- codex: edge-case (medium): Idempotency should include partial-failure states: old bind fstab still present, image exists but wrong type/size/owner, image attached to a loop device, /tmp mounted from root, tmp-evict half-installed, and /workspace/.tmp non-empty. -->
+   - sha256 of `/usr/local/sbin/tmp-evict`, `tmp-evict.service`, `tmp-evict.timer` match across all 4 VMs.
+   - All 4 fstab `/tmp` lines reference `/workspace/.tmp/img` (no stale bind lines).
+   - `tmp-evict.timer` is `enabled` + `active` on each.
+   - Image owner/mode/size/blkid match canonical on all 4.
+   - Parent dir `/workspace/.tmp/` is `0700 root:root` on all 4.
+   - `losetup -no BACK-FILE` for `/tmp`'s source equals `/workspace/.tmp/img` on all 4.
+
+8. **Restic exclude effective**: on one VM, `systemctl cat restic-backup.service | grep -- '--exclude'` includes `/workspace/.tmp`. A test run (`systemctl start restic-backup.service`) does not balloon the snapshot size.
+
+9. **24-hour soak**: T+24 h, all 4 VMs `df -h /tmp` shows steady-state usage well under 60 %. `journalctl -u tmp-evict.service --since '24h ago'` shows the timer fired ~288 times (every 5 min) with mostly clean exits; any evictions logged.
+
+10. **Idempotency (incl. partial-failure states)**: re-running the bootstrap template against a fixed VM yields no observable change in the new files' content/mode/owner/size. Specific partial-failure paths to test:
+    - Old bind line still in fstab → bootstrap removes it.
+    - Image exists but wrong size or wrong owner → bootstrap re-creates only if NOT mounted; otherwise logs discrepancy.
+    - Image exists and is currently attached to a loop device but NOT mounted at `/tmp` (somehow) → bootstrap detaches via `losetup -d` and reuses or recreates.
+    - tmp-evict half-installed (script present, timer missing) → bootstrap completes the install.
+    - `/workspace/.tmp` still a directory (not the image) → bootstrap empties it, treats as fresh.
 
 ## Out of scope
 
 - **Switching to tmpfs `/tmp`**: would tie `/tmp` to RAM; 6 GiB minus k8s/agents leaves too little. Loopback gives us the isolation + cap without the RAM tax. Tmpfs documented as an alternative but not pursued.
-- **Prometheus alert on `/tmp` fill**: now meaningful since `/tmp` is its own device in node-exporter's view. But the claude-worker VMs aren't yet scraped by the kube-prometheus-stack node-exporter DaemonSet (the rdxa k3s hosts ARE, the Incus VMs inside them are NOT). That coverage gap is a separate workstream — same one called out at the end of the 2026-05-24 plan. This plan stays focused on system-side controls; the alert is the next thing to build once VM scraping lands.
+- **Prometheus alert on `/tmp` fill**: meaningful now that `/tmp` is its own device in node-exporter's view. But the claude-worker VMs aren't yet scraped by the kube-prometheus-stack node-exporter DaemonSet (the rdxa k3s hosts ARE; the Incus VMs inside them are NOT). That coverage gap is a separate workstream — same one called out at the end of the 2026-05-24 plan.
 - **Per-tool `$TMPDIR` redirection (e.g. forge → `/workspace/forge-tmp`)**: would shift the load off `/tmp` entirely for known-leaky tools. Requires application/agent cooperation; doesn't replace `/tmp` discipline.
-- **Resizing the loopback image online**: noted in design but not part of the initial cutover. Would be its own short procedure (`truncate -s NEW + e2fsck -f + resize2fs`); worth scripting if we end up adjusting the cap frequently.
-<!-- codex: correctness (medium): Even as out-of-scope guidance, this procedure is unsafe as written for a mounted image because e2fsck is offline-only. Document separate online-grow and offline-shrink procedures. -->
+- **Resizing the loopback image**: separate procedures (NOT lumped together — `e2fsck` is offline-only):
+  - **Online GROW** (e.g. 12 GiB → 25 GiB): with `/tmp` still mounted, `fallocate -l NEW_SIZE /workspace/.tmp/img` (extends backing file), then `resize2fs /dev/loopN` (online ext4 grow). No fsck.
+  - **OFFLINE SHRINK** (12 GiB → 4 GiB): drain + `umount /tmp` first. Then `e2fsck -f /workspace/.tmp/img`, `resize2fs /workspace/.tmp/img NEW_SIZE`, `truncate -s NEW_SIZE /workspace/.tmp/img`, remount. Ext4 doesn't shrink while mounted.
 - **Eliminating the time-based backstop** (`systemd-tmpfiles-clean.timer` + `d /tmp 8h`): redundant once the size watcher proves stable. Keep both for now; collapse later once we have data showing the watcher catches everything.
 
 <!-- codex-review-status: complete -->
