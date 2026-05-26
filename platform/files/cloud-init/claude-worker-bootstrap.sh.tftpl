@@ -369,8 +369,14 @@ IMG_PATH=$IMG_PARENT/img
 # new image). Clean drain so we don't repeat the tmux-orphan class.
 if findmnt -n /tmp 2>/dev/null | grep -q ' /workspace/\.tmp '; then
   echo "==> /tmp is on legacy bind to /workspace/.tmp dir; running migration"
-  systemctl stop ttyd.service 2>/dev/null || true
-  systemctl stop restic-backup.service 2>/dev/null || true
+  # Stop ttyd (it exists in this state — installed by the same template, and
+  # the legacy bind detection only triggers on previously-bootstrapped VMs).
+  # No `|| true`: systemctl exit non-zero here is operator-visible (a service
+  # we can't stop blocks the drain).
+  systemctl stop ttyd.service 2>/dev/null
+  systemctl stop restic-backup.service 2>/dev/null
+  # tmux + fuser kill ARE legitimately idempotent — non-zero just means
+  # "nothing to kill" (re-entry case after partial drain).
   tmux kill-server 2>/dev/null || true
   sleep 2
   fuser -mk /tmp 2>/dev/null || true
@@ -541,11 +547,48 @@ is_excluded() {
   return 1
 }
 
+# Path-scoped check: does any process currently hold an open fd inside
+# `path` (the directory itself or any nested file)? Walks /proc/*/fd
+# directly so we don't depend on `lsof` (not in base) and don't fall into
+# the `fuser -m` trap (which matches the whole filesystem, not the path).
+has_open_fd_in() {
+  local path="$1"
+  local prefix="${path%/}/"
+  local fd target
+  for fd in /proc/[0-9]*/fd/[0-9]*; do
+    target=$(readlink "$fd" 2>/dev/null) || continue
+    case "$target" in
+      "$path"|"$prefix"*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# List PIDs holding open fds inside `path`. Used to enrich the
+# "deleted-but-space-not-reclaimed" log message.
+pids_open_in() {
+  local path="$1"
+  local prefix="${path%/}/"
+  local fd target
+  local pids=""
+  for fd in /proc/[0-9]*/fd/[0-9]*; do
+    target=$(readlink "$fd" 2>/dev/null) || continue
+    case "$target" in
+      "$path"|"$prefix"*)
+        local pid="${fd#/proc/}"
+        pid="${pid%%/*}"
+        case " $pids " in *" $pid "*) ;; *) pids="${pids:+$pids }$pid" ;; esac
+        ;;
+    esac
+  done
+  echo "$pids"
+}
+
 # Activity score = max(parent mtime, recursive newest mtime). If any process
 # holds an open fd inside the path, treat as "active now" (highest score).
 score() {
   local path="$1"
-  if fuser -m -- "$path" >/dev/null 2>&1; then
+  if has_open_fd_in "$path"; then
     date +%s
     return
   fi
@@ -585,11 +628,14 @@ for c in "${candidates[@]}"; do
   [ "$cur" -lt "$LOW" ] && break
   IFS=$'\t' read -r _score path <<< "$c"
   prev=$cur
+  # Snapshot holders BEFORE rm — once the path is gone, readlinks resolve
+  # to "(deleted)" suffixes which won't match our case patterns.
+  holders=$(pids_open_in "$path")
   log "tmp-evict: deleting $path (usage was ${cur}%)"
   rm -rf -- "$path"
   cur=$(pct)
   if [ "$cur" -ge "$prev" ]; then
-    log "tmp-evict: note: usage did not drop after deleting $path (open-deleted writer holding space?)"
+    log "tmp-evict: note: usage did not drop after deleting $path (open-deleted writer holding space?) active_pids=${holders:-none}"
   fi
 done
 
