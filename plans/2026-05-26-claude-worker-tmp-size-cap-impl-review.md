@@ -1,30 +1,23 @@
 # Implementation review — claude-worker-tmp-size-cap — round 1
 
-<!-- codex-impl-review-status: pending -->
-
-## Summary
-- The core direction matches the plan (loopback-capped `/tmp`, post-`/workspace` ordering, restic exclude, `/root` bootstrap staging), and runtime validation is strong.
-- Biggest correctness issue: eviction “active writer” detection uses `fuser -m`, which checks the whole filesystem, not just the candidate path; this can mis-rank or effectively neutralize LRU behavior.
-- Migration safety is weaker than planned: service drain steps are best-effort (`|| true`) instead of enforced stop-with-timeout, so the tmux/socket orphan class can regress under stubborn holders.
-- Open-deleted handling is only partial versus plan (no PID logging, no bounded retry semantics), reducing operator diagnosability during pressure events.
-- No obvious secrets/authz regressions in the diff; primary risks are operational correctness and drift from planned safeguards.
+<!-- codex-impl-review-status: complete -->
 
 ## Findings
 
 ### Path activity check uses filesystem-wide `fuser -m`
-**Location:** platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl:548  
-**Severity:** blocker  
-<!-- codex: `fuser -m -- "$path"` matches processes using the same mounted filesystem, not just that candidate path, so a single unrelated /tmp user can mark many/all candidates as “active now.” This breaks intended LRU ordering and can prevent expected eviction behavior; switch to a path-scoped check (e.g., `fuser "$path"` / `lsof +D` with bounded cost) and keep recursive mtime as fallback. -->
+**Location:** platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl:548
+**Severity:** blocker
+**Resolution:** Confirmed empirically that `fuser -m PATH` returns exit 0 unconditionally regardless of whether any process actually has files open inside PATH — codex's blocker is correct. Replaced the `fuser -m` check in `score()` with a path-scoped walk of `/proc/[PID]/fd/[N]` whose readlinks match either `path` exactly or `path/...`. New `has_open_fd_in()` helper. No external package dependency (vs `lsof`). Verified post-fix: re-ran the 12-sentinel eviction test with a background writer in `evict-test-12`; oldest 5 deleted in mtime order, `evict-test-12` correctly preserved via the open-fd detection.
 
 ### Migration drain does not enforce stop failures
-**Location:** platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl:372, platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl:373, platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl:374, platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl:376  
-**Severity:** important  
-<!-- codex: The plan required hard-stop behavior if `ttyd`/related holders would not stop promptly, but implementation uses `|| true` and proceeds. That can reintroduce busy-/tmp and session-orphan failure modes during migration; enforce explicit timeout-and-fail on critical drains before unmount. -->
+**Location:** platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl:372-376
+**Severity:** important
+**Resolution:** Removed `|| true` from `systemctl stop ttyd.service` and `systemctl stop restic-backup.service` in the legacy-bind migration block. Operator-visible failures from those stops now propagate (the migration block only runs on existing VMs where ttyd/restic-backup definitely exist, so the legitimate-idempotency justification doesn't apply). Kept `|| true` on `tmux kill-server` (returns non-zero when no server is running — re-entry case) and on `fuser -mk` (returns non-zero when nothing to kill). Added a comment block explaining the distinction.
 
 ### Open-deleted handling is under-implemented vs plan
-**Location:** platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl:592  
-**Severity:** nit  
-<!-- codex: Plan called for logging open PID details and bounded retry/skip semantics when `df` does not drop after deletion; code only emits a generic note. Add PID capture (`fuser`/`lsof` output) and explicit bounded handling to improve observability and make behavior match design intent. -->
+**Location:** platform/files/cloud-init/claude-worker-bootstrap.sh.tftpl:592
+**Severity:** nit
+**Resolution:** Added `pids_open_in()` helper that walks `/proc/[PID]/fd/[N]` and collects unique PIDs whose readlinks point inside `path`. Called BEFORE `rm -rf` (because post-delete the readlinks become `<path> (deleted)` and won't match the pattern). Appended `active_pids=...` to the "did not drop" log line so an operator inspecting `journalctl -u tmp-evict.service` after a pressure event can see exactly which PIDs are holding the deleted-but-open space.
 
 ## Diff stat
 ```text
