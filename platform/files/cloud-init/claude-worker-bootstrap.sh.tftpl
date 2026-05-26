@@ -1381,6 +1381,17 @@ cat > /usr/local/bin/claude-dashboard <<'EOF'
 # Build (or attach to) the multi-window 'sessions' tmux session.
 SESSION=sessions
 
+# When invoked from a TTY (interactive shell), attach after ensuring the
+# session exists. When invoked non-interactively (e.g., the
+# claude-dashboard.service systemd unit that fires once at boot), skip the
+# attach — `tmux attach` without a TTY fails and would mark the service
+# unit as failed even though the session was created successfully.
+attach_if_tty() {
+  if [ -t 0 ] && [ -t 1 ]; then
+    exec tmux attach -t "$SESSION"
+  fi
+}
+
 # Backward compat: an earlier version of this launcher named the session
 # 'dashboard'. If the old name still exists (and the new one doesn't),
 # rename it in-place so the user keeps their state.
@@ -1389,7 +1400,8 @@ if tmux has-session -t dashboard 2>/dev/null && ! tmux has-session -t "$SESSION"
 fi
 
 if tmux has-session -t "$SESSION" 2>/dev/null; then
-  exec tmux attach -t "$SESSION"
+  attach_if_tty
+  exit 0
 fi
 
 # NB: `home` is a plain shell so typing `exit` closes it like any terminal.
@@ -1424,9 +1436,51 @@ tmux new-window   -t "$SESSION:" -n docker  'while true; do oxker; sleep 0.5; do
 tmux new-window   -t "$SESSION:" -n cluster 'while true; do clear; k9s --kubeconfig=$HOME/.kube/config 2>/dev/null || { echo "k9s exited (retrying in 2s). kubectl probe:"; kubectl --kubeconfig=$HOME/.kube/config get nodes 2>&1 | head -6; }; sleep 2; done'
 tmux new-window   -t "$SESSION:" -n cheats  'while true; do clear; pr -m -t -w $(tput cols) /usr/local/share/cheat-tmux.txt /usr/local/share/cheat-linux.txt | less -R; done'
 tmux select-window -t "$SESSION:home"
-exec tmux attach -t "$SESSION"
+attach_if_tty
 EOF
 chmod 0755 /usr/local/bin/claude-dashboard
+
+# --------------------------------------------------------------------------
+# claude-dashboard.service — auto-create the multi-window dashboard at boot
+# under c4's tmux server. Pairs with lingering (enabled below) so c4's
+# user resources persist across reboots without a login.
+# --------------------------------------------------------------------------
+loginctl enable-linger ${ssh_user}
+
+# c4's UID is 1000 (the first non-system user the bootstrap creates). The
+# XDG_RUNTIME_DIR matches /run/user/$UID which pam_systemd / lingering keep
+# populated.
+_dash_uid=$(id -u ${ssh_user})
+
+_dash_svc=$(mktemp)
+cat > "$_dash_svc" <<SVC_EOF
+[Unit]
+Description=claude-dashboard tmux session for ${ssh_user}
+After=network-online.target ttyd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${ssh_user}
+Group=${ssh_user}
+Environment=HOME=/home/${ssh_user}
+Environment=USER=${ssh_user}
+Environment=XDG_RUNTIME_DIR=/run/user/${_dash_uid}
+ExecStart=/usr/local/bin/claude-dashboard
+# Don't kill the spawned tmux server when the service "stops" (oneshot exits).
+KillMode=process
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+SVC_EOF
+if ! cmp -s "$_dash_svc" /etc/systemd/system/claude-dashboard.service 2>/dev/null; then
+  install -m 0644 -o root -g root "$_dash_svc" /etc/systemd/system/claude-dashboard.service
+fi
+rm -f "$_dash_svc"
+
+systemctl daemon-reload
+systemctl enable --now claude-dashboard.service
 
 # Menu wrapper invoked by tmux's MouseDown1StatusLeft binding (status-left
 # click). Enumerates current sessions and pops a display-menu — flat, no
