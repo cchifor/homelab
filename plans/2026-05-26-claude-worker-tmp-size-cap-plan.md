@@ -256,4 +256,4 @@ The drain step (2-3) is what prevents the tmux orphan class. Migration completes
   - **OFFLINE SHRINK** (12 GiB → 4 GiB): drain + `umount /tmp` first. Then `e2fsck -f /workspace/.tmp/img`, `resize2fs /workspace/.tmp/img NEW_SIZE`, `truncate -s NEW_SIZE /workspace/.tmp/img`, remount. Ext4 doesn't shrink while mounted.
 - **Eliminating the time-based backstop** (`systemd-tmpfiles-clean.timer` + `d /tmp 8h`): redundant once the size watcher proves stable. Keep both for now; collapse later once we have data showing the watcher catches everything.
 
-<!-- codex-review-status: complete -->
+<!-- codex-review-status: finalized -->
