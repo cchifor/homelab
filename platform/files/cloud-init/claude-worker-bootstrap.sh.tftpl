@@ -92,133 +92,6 @@ done
 
 # Companion helper for a GitHub Actions view (typical use: a tmux pane running
 # `watch -tc -n 15 gh-actions-fleet` below gh-dash in the github window).
-# -----------------------------------------------------------------------------
-# /tmp hygiene — generic, not pattern-enumerated.
-#
-# Why: per the 2026-05-23 incident, /tmp/forge-dry-* leaked 17 GB and filled
-# root. The earlier per-pattern guard here (`d /tmp/forge-dry-* 1d`) was
-# semantically wrong — the `d` type cleans CONTENTS inside matching dirs, not
-# the dirs themselves. It also wouldn't catch tomorrow's leak under a
-# different name. Replaced with a generic 4-layer defense (see plans/
-# 2026-05-24-claude-worker-tmp-cleanup-plan.md):
-#
-#   1. /etc/tmpfiles.d/00-tmp-retention.conf  — 8h aging on /tmp contents,
-#      with explicit `x` exclusions for IPC/runtime sockets (tmux, ssh,
-#      X11, systemd-private). Pattern-agnostic.
-#   2. systemd-tmpfiles-clean.timer drop-in — hourly cadence (default
-#      is daily; too slow for the observed ~52 GB/day burst rate).
-#   3. /tmp bind-mounted onto /workspace/.tmp via /etc/fstab — moves /tmp
-#      off the 31 GB root onto the 47 GB workspace volume. nodev+nosuid
-#      hardens the world-writable persistent scratch.
-#   4. /etc/tmpfiles.d/zz-tmp-keep.conf — operator-editable excludes for
-#      paths to preserve regardless of age. Written once, never
-#      overwritten by re-runs.
-#
-# All idempotent (cmp -s + install; fstab line gated on grep -q; tmpfiles
-# files re-written only on content change). Stale clean-test-residue.conf
-# is removed.
-# -----------------------------------------------------------------------------
-
-rm -f /etc/tmpfiles.d/clean-test-residue.conf
-
-mkdir -p /etc/tmpfiles.d /etc/systemd/system/systemd-tmpfiles-clean.timer.d
-
-# Layer 1: /etc/tmpfiles.d/00-tmp-retention.conf
-_tmp_retention_new=$(mktemp)
-cat > "$_tmp_retention_new" <<'EOF'
-# Generic /tmp hygiene. Anything under /tmp not modified in 8 h is fair
-# game for systemd-tmpfiles-clean. Pattern-agnostic — no per-tool list.
-# /var/tmp keeps the system default (30 d) elsewhere; this rule is /tmp-only.
-
-# Preserve IPC/runtime sockets regardless of mtime.
-x /tmp/.X11-unix
-x /tmp/.ICE-unix
-x /tmp/.font-unix
-x /tmp/.Test-unix
-x /tmp/.XIM-unix
-x /tmp/systemd-private-*
-x /tmp/tmux-*
-x /tmp/ssh-*
-
-# Aggressive aging on the rest.
-d /tmp 1777 root root 8h
-EOF
-if ! cmp -s "$_tmp_retention_new" /etc/tmpfiles.d/00-tmp-retention.conf 2>/dev/null; then
-  install -m 0644 -o root -g root "$_tmp_retention_new" /etc/tmpfiles.d/00-tmp-retention.conf
-fi
-rm -f "$_tmp_retention_new"
-
-# Layer 2: hourly drop-in for systemd-tmpfiles-clean.timer
-_timer_dropin_new=$(mktemp)
-cat > "$_timer_dropin_new" <<'EOF'
-[Timer]
-# Override upstream's daily cadence. /tmp can fill faster than that on
-# these workers (observed ~52 GB/day under forge-dry workload).
-OnBootSec=
-OnUnitActiveSec=
-OnCalendar=hourly
-EOF
-if ! cmp -s "$_timer_dropin_new" /etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf 2>/dev/null; then
-  install -m 0644 -o root -g root "$_timer_dropin_new" /etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf
-fi
-rm -f "$_timer_dropin_new"
-
-# Layer 4: operator-editable excludes (write only if absent so edits survive)
-if [ ! -f /etc/tmpfiles.d/zz-tmp-keep.conf ]; then
-  cat > /etc/tmpfiles.d/zz-tmp-keep.conf <<'EOF'
-# Operator-editable exclusions. Anything listed here is excluded from
-# /tmp cleanup regardless of age. Use sparingly — /tmp is by convention
-# ephemeral; long-lived scratch belongs under /workspace/$USER/ instead.
-# "zz-" prefix ensures these rules load after 00-tmp-retention.conf.
-#
-# Examples (uncomment to use):
-# x /tmp/rust-repro
-# x /tmp/mutmut-pr-gate
-EOF
-  chmod 0644 /etc/tmpfiles.d/zz-tmp-keep.conf
-fi
-
-# Layer 3: bind-mount /tmp onto /workspace/.tmp (idempotent).
-# Hard precondition: /workspace must be mounted. Without it, /workspace/.tmp
-# lands on root fs and the bind defeats the capacity + safety design.
-mountpoint -q /workspace || { echo "ERROR: /workspace is not mounted; refusing to set up /tmp bind" >&2; exit 1; }
-
-mkdir -p /workspace/.tmp
-chmod 1777 /workspace/.tmp
-chown root:root /workspace/.tmp
-if ! grep -qE '^/workspace/\.tmp[[:space:]]+/tmp[[:space:]]' /etc/fstab; then
-  printf '/workspace/.tmp\t/tmp\tnone\tbind,nodev,nosuid,nofail,x-systemd.requires=/workspace\t0\t0\n' >> /etc/fstab
-fi
-
-# Unconditional daemon-reload so systemd picks up the fstab + timer drop-in.
-# Matches the plan's explicit sequencing; cheap on no-op runs.
-systemctl daemon-reload
-
-# First-time live swap: only if /tmp is not already bound to /workspace/.tmp.
-# Crash-safe: if a prior run crashed mid-swap, /tmp.preswap exists and /tmp
-# may be missing or empty. Recover by ensuring /tmp exists with 1777 and
-# completing the mount. Operator reclaims /tmp.preswap manually (plan
-# § "One-shot apply" step 5).
-if ! findmnt -n /tmp 2>/dev/null | grep -q '/workspace/\.tmp'; then
-  if [ -d /tmp.preswap ]; then
-    # Recovery: a prior run did `mv /tmp /tmp.preswap` and crashed before
-    # mounting. /tmp may or may not exist yet. Ensure it does, 1777, then
-    # mount over it.
-    [ -d /tmp ] || mkdir /tmp
-    chmod 1777 /tmp
-  else
-    # Normal first-time path.
-    mv /tmp /tmp.preswap
-    mkdir /tmp
-    chmod 1777 /tmp
-  fi
-  mount /tmp 2>/dev/null || mount -o bind,nodev,nosuid /workspace/.tmp /tmp
-fi
-
-# Enable the timer last, so daemon-reload above has picked up the drop-in.
-# No stderr suppression: a failure here means Layer 2 is broken and we want
-# the bootstrap log to surface it.
-systemctl enable --now systemd-tmpfiles-clean.timer
 
 cat > /usr/local/bin/gh-actions-fleet <<'EOF'
 #!/usr/bin/env bash
@@ -396,6 +269,381 @@ for u in ${ssh_user} claude-agent; do
   cp /etc/skel/.tmux.conf /home/$u/.tmux.conf
   chown $u:$u /home/$u/.tmux.conf
 done
+
+# -----------------------------------------------------------------------------
+# /tmp hygiene — hard-capped loopback + size-driven eviction + time-based backstop.
+#
+# Replaces the bind-mount-on-/workspace/.tmp approach from PR #1 (2026-05-24).
+# The bind gave us workspace-backed capacity but shared fate with Docker /
+# containerd and had no hard size cap. This block:
+#
+#   1. Carves a preallocated 12 GiB ext4 image at /workspace/.tmp/img
+#      (root:root, parent dir 0700) and mounts it as /tmp. Hard cap,
+#      reserved-on-disk, hijack-resistant.
+#   2. Installs /usr/local/sbin/tmp-evict + tmp-evict.{service,timer}. Every
+#      5 min, if /tmp usage >= 60 %, deletes oldest top-level dirs (skipping
+#      IPC sockets and operator-listed paths) until usage < 50 %.
+#   3. Keeps the prior PR's /etc/tmpfiles.d/00-tmp-retention.conf (8h /tmp
+#      aging) + zz-tmp-keep.conf (operator excludes) + hourly tmpfiles-clean
+#      timer drop-in as a slow backstop.
+#
+# Bootstrap ordering matters: this block runs AFTER /workspace is mounted
+# (the loop image lives on /workspace). See plans/2026-05-26-claude-worker-
+# tmp-size-cap-plan.md for the full design + risk analysis (codex-reviewed).
+# -----------------------------------------------------------------------------
+
+mountpoint -q /workspace || { echo "ERROR: /workspace is not mounted; refusing to set up /tmp hygiene" >&2; exit 1; }
+
+mkdir -p /etc/tmpfiles.d /etc/systemd/system/systemd-tmpfiles-clean.timer.d
+
+# Remove stale config from the original 2026-05-23 fix attempt.
+rm -f /etc/tmpfiles.d/clean-test-residue.conf
+
+# Layer 1: /etc/tmpfiles.d/00-tmp-retention.conf (8 h aging, IPC-aware).
+_tmp_retention_new=$(mktemp)
+cat > "$_tmp_retention_new" <<'EOF'
+# Generic /tmp hygiene. Anything under /tmp not modified in 8 h is fair
+# game for systemd-tmpfiles-clean. Pattern-agnostic — no per-tool list.
+
+# Preserve IPC/runtime sockets regardless of mtime.
+x /tmp/.X11-unix
+x /tmp/.ICE-unix
+x /tmp/.font-unix
+x /tmp/.Test-unix
+x /tmp/.XIM-unix
+x /tmp/systemd-private-*
+x /tmp/tmux-*
+x /tmp/ssh-*
+
+# Aggressive aging on the rest.
+d /tmp 1777 root root 8h
+EOF
+if ! cmp -s "$_tmp_retention_new" /etc/tmpfiles.d/00-tmp-retention.conf 2>/dev/null; then
+  install -m 0644 -o root -g root "$_tmp_retention_new" /etc/tmpfiles.d/00-tmp-retention.conf
+fi
+rm -f "$_tmp_retention_new"
+
+# Layer 2: hourly drop-in for systemd-tmpfiles-clean.timer.
+_timer_dropin_new=$(mktemp)
+cat > "$_timer_dropin_new" <<'EOF'
+[Timer]
+# Override upstream's daily cadence. /tmp can fill faster than that on
+# these workers (observed ~52 GB/day under forge-dry workload).
+OnBootSec=
+OnUnitActiveSec=
+OnCalendar=hourly
+EOF
+if ! cmp -s "$_timer_dropin_new" /etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf 2>/dev/null; then
+  install -m 0644 -o root -g root "$_timer_dropin_new" /etc/systemd/system/systemd-tmpfiles-clean.timer.d/hourly.conf
+fi
+rm -f "$_timer_dropin_new"
+
+# Layer 4: operator-editable excludes (write only if absent so edits survive).
+if [ ! -f /etc/tmpfiles.d/zz-tmp-keep.conf ]; then
+  cat > /etc/tmpfiles.d/zz-tmp-keep.conf <<'EOF'
+# Operator-editable exclusions. Anything listed here is excluded from
+# /tmp cleanup regardless of age. Use sparingly — /tmp is by convention
+# ephemeral; long-lived scratch belongs under /workspace/$USER/ instead.
+# "zz-" prefix ensures these rules load after 00-tmp-retention.conf.
+#
+# Examples (uncomment to use):
+# x /tmp/rust-repro
+# x /tmp/mutmut-pr-gate
+EOF
+  chmod 0644 /etc/tmpfiles.d/zz-tmp-keep.conf
+fi
+
+# Layer 3a: hard-capped /tmp via preallocated loopback image on /workspace.
+#
+# Parent dir /workspace/.tmp/ is 0700 root:root so unprivileged users cannot
+# rename or replace the image inode (kernel mount attack surface).
+# The image itself is 0600 root:root. fallocate (not truncate) preallocates
+# all 12 GiB on /workspace, isolating /tmp's worst case from /workspace's
+# free space.
+IMG_SIZE_BYTES=$((12 * 1024 * 1024 * 1024))   # 12 GiB
+IMG_PARENT=/workspace/.tmp
+IMG_PATH=$IMG_PARENT/img
+
+# Migrate from the legacy bind-mount layout (PR #1, 2026-05-24) if present.
+# Detect: /tmp is bind-mounted onto /workspace/.tmp (a directory, not the
+# new image). Clean drain so we don't repeat the tmux-orphan class.
+if findmnt -n /tmp 2>/dev/null | grep -q ' /workspace/\.tmp '; then
+  echo "==> /tmp is on legacy bind to /workspace/.tmp dir; running migration"
+  systemctl stop ttyd.service 2>/dev/null || true
+  systemctl stop restic-backup.service 2>/dev/null || true
+  tmux kill-server 2>/dev/null || true
+  sleep 2
+  fuser -mk /tmp 2>/dev/null || true
+  umount /tmp || { echo "ERROR: umount /tmp failed; aborting migration" >&2; exit 1; }
+  if [ -d "$IMG_PARENT" ] && [ -n "$(ls -A "$IMG_PARENT" 2>/dev/null)" ]; then
+    echo "==> legacy /workspace/.tmp dir size: $(du -sh "$IMG_PARENT" | cut -f1) (removing)"
+    rm -rf "$IMG_PARENT"
+  fi
+fi
+
+# Create / verify the loopback image.
+_need_recreate=0
+if [ ! -f "$IMG_PATH" ]; then
+  _need_recreate=1
+elif ! findmnt -n /tmp 2>/dev/null | grep -q '/dev/loop'; then
+  # Validate only when NOT currently mounted from a loop device (refuse to
+  # touch a live image).
+  actual_size=$(stat -c %s "$IMG_PATH" 2>/dev/null || echo 0)
+  actual_blocks=$(stat -c %b "$IMG_PATH" 2>/dev/null || echo 0)
+  actual_blksz=$(stat -c %B "$IMG_PATH" 2>/dev/null || echo 512)
+  actual_alloc=$(( actual_blocks * actual_blksz ))
+  actual_owner=$(stat -c '%u:%g' "$IMG_PATH" 2>/dev/null || echo "?")
+  actual_mode=$(stat -c '%a' "$IMG_PATH" 2>/dev/null || echo "?")
+  [ "$actual_size" != "$IMG_SIZE_BYTES" ] && _need_recreate=1
+  [ "$actual_alloc" -lt $(( IMG_SIZE_BYTES * 9 / 10 )) ] && _need_recreate=1
+  [ "$actual_owner" != "0:0" ] && _need_recreate=1
+  [ "$actual_mode" != "600" ] && _need_recreate=1
+  if ! blkid -t TYPE=ext4 "$IMG_PATH" >/dev/null 2>&1; then
+    _need_recreate=1
+  fi
+fi
+
+if [ "$_need_recreate" = "1" ]; then
+  echo "==> creating loopback image at $IMG_PATH (12 GiB preallocated ext4)"
+  # Detach any stale loop devices referencing this path.
+  losetup -j "$IMG_PATH" 2>/dev/null | cut -d: -f1 | xargs -r losetup -d 2>/dev/null || true
+  rm -f "$IMG_PATH"
+  install -d -m 0700 -o root -g root "$IMG_PARENT"
+  fallocate -l "$IMG_SIZE_BYTES" "$IMG_PATH"
+  chmod 0600 "$IMG_PATH"
+  chown root:root "$IMG_PATH"
+  mkfs.ext4 -m 0 -F -L workspace-tmp "$IMG_PATH" >/dev/null 2>&1
+fi
+# Always reinforce parent dir mode/owner (defense in depth on every run).
+# `chmod 0700` does NOT clear setgid on Linux when the parent (/workspace) has
+# setgid set — newly created subdirs inherit it. Explicit `chmod g-s` here
+# leaves mode at a clean 0700.
+chmod 0700 "$IMG_PARENT"
+chmod g-s "$IMG_PARENT"
+chown root:root "$IMG_PARENT"
+
+# fstab: remove ANY pre-existing /tmp lines (old bind, stale attempts),
+# then append the canonical loop line. install via temp file = atomic.
+_fstab_new=$(mktemp)
+grep -vE '[[:space:]]/tmp[[:space:]]' /etc/fstab > "$_fstab_new"
+printf '%s\t/tmp\text4\tloop,nodev,nosuid,nofail,x-systemd.requires=/workspace\t0\t0\n' "$IMG_PATH" >> "$_fstab_new"
+if ! cmp -s "$_fstab_new" /etc/fstab; then
+  install -m 0644 -o root -g root "$_fstab_new" /etc/fstab
+fi
+rm -f "$_fstab_new"
+
+# Pick up the new fstab entry (and any other unit changes from this block).
+systemctl daemon-reload
+
+# Mount /tmp from the image if not already so. Brief drain if /tmp is on
+# something else (e.g. fresh boot before fstab activation has run).
+if ! findmnt -n /tmp 2>/dev/null | grep -q '/dev/loop'; then
+  if findmnt -n /tmp 2>/dev/null; then
+    systemctl stop ttyd.service 2>/dev/null || true
+    tmux kill-server 2>/dev/null || true
+    sleep 2
+    fuser -mk /tmp 2>/dev/null || true
+    umount /tmp || { echo "ERROR: umount /tmp failed; cannot proceed" >&2; exit 1; }
+  fi
+  [ -d /tmp ] || mkdir /tmp
+  chmod 1777 /tmp                # sets the mountpoint mode (shadowed by mount)
+  mount /tmp
+fi
+# Sticky-world-writable mode on the mounted /tmp's root dir. mkfs.ext4
+# creates the root dir as 755 root:root by default; without this chmod,
+# non-root users get Permission denied on /tmp.
+chmod 1777 /tmp
+
+# Post-mount health check: backing file must be our image. Without this,
+# `nofail` could silently leave /tmp on the root fs after a degraded boot.
+_actual_source=$(findmnt -no SOURCE /tmp)
+_actual_backing=$(losetup --noheadings --output BACK-FILE "$_actual_source" 2>/dev/null || echo "")
+if [ "$_actual_backing" != "$IMG_PATH" ]; then
+  echo "ERROR: /tmp source $_actual_source backing $_actual_backing, expected $IMG_PATH" >&2
+  exit 1
+fi
+
+# Layer 3b: tmp-evict watcher script + units (size-driven LRU eviction).
+_tmpevict_new=$(mktemp)
+cat > "$_tmpevict_new" <<'EVICT_SH'
+#!/bin/bash
+# Size-driven /tmp eviction watcher (the "log rotation" idea).
+# Runs every 5 min via tmp-evict.timer. When /tmp usage >= HIGH, delete
+# oldest top-level dirs (skipping IPC + operator excludes) until usage < LOW.
+#
+# Safety rails:
+#   - flock (no concurrent runs)
+#   - mount assertion (only acts on the expected loop image; bails on
+#     degraded mode so we never delete root-fs /tmp)
+#   - activity score combines parent mtime, recursive newest mtime, and
+#     fuser open-file check (catches in-flight writes)
+#   - open-deleted handling (df doesn't drop if writer holds the file)
+
+set -euo pipefail
+
+HIGH=60
+LOW=50
+TMP=/tmp
+EXPECTED_BACKING=/workspace/.tmp/img
+
+log() { echo "$(date -Iseconds) $*"; }
+
+# Single-instance lock.
+exec 9>/run/tmp-evict.lock
+flock -n 9 || { log "another tmp-evict is running; exiting"; exit 0; }
+
+# Mount assertion: /tmp must be the loop image we expect. Degraded boot must
+# never trigger root-fs /tmp deletion.
+src=$(findmnt -no SOURCE "$TMP" 2>/dev/null || true)
+case "$src" in
+  /dev/loop*) ;;
+  *) log "ERROR: $TMP source is '$src', not a loop device; aborting"; exit 1 ;;
+esac
+backing=$(losetup --noheadings --output BACK-FILE "$src" 2>/dev/null || true)
+if [ "$backing" != "$EXPECTED_BACKING" ]; then
+  log "ERROR: $TMP backing is '$backing', expected '$EXPECTED_BACKING'; aborting"
+  exit 1
+fi
+
+pct() { df --output=pcent "$TMP" | tail -1 | tr -d ' %'; }
+
+cur=$(pct)
+if [ "$cur" -lt "$HIGH" ]; then
+  exit 0
+fi
+log "tmp-evict: starting (usage=${cur}%, high=${HIGH}, low=${LOW})"
+
+# Effective exclude list = hard-coded sanity + `x` rules from tmpfiles config.
+exclude_patterns=(
+  # IPC + runtime sockets
+  '.X11-unix' '.ICE-unix' '.font-unix' '.Test-unix' '.XIM-unix'
+  'systemd-private-*' 'tmux-*' 'ssh-*' 'dbus-*' 'pulse-*' 'gpg-*'
+  # ext4 administrative dirs
+  'lost+found'
+)
+while IFS= read -r line; do
+  # shellcheck disable=SC2086
+  set -- $line
+  type="${1:-}"
+  path="${2:-}"
+  if [ "$type" = "x" ]; then
+    case "$path" in
+      /tmp/*) exclude_patterns+=("${path#/tmp/}") ;;
+    esac
+  fi
+done < <(systemd-tmpfiles --cat-config 2>/dev/null)
+
+is_excluded() {
+  local name="$1"
+  for p in "${exclude_patterns[@]}"; do
+    case "$name" in $p) return 0 ;; esac
+  done
+  return 1
+}
+
+# Activity score = max(parent mtime, recursive newest mtime). If any process
+# holds an open fd inside the path, treat as "active now" (highest score).
+score() {
+  local path="$1"
+  if fuser -m -- "$path" >/dev/null 2>&1; then
+    date +%s
+    return
+  fi
+  local parent_mtime nested_mtime
+  parent_mtime=$(stat -c %Y "$path" 2>/dev/null || echo 0)
+  nested_mtime=$(find "$path" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
+  [ -z "$nested_mtime" ] && nested_mtime=0
+  if [ "$nested_mtime" -gt "$parent_mtime" ]; then
+    echo "$nested_mtime"
+  else
+    echo "$parent_mtime"
+  fi
+}
+
+# Candidate list: top-level entries under /tmp (incl. dotfiles), excluding above.
+shopt -s nullglob dotglob
+mapfile -t candidates < <(
+  for entry in "$TMP"/*; do
+    [ -e "$entry" ] || continue
+    [ "$entry" = "$TMP/." ] || [ "$entry" = "$TMP/.." ] && continue
+    name=$(basename "$entry")
+    is_excluded "$name" && continue
+    s=$(score "$entry")
+    printf '%s\t%s\n' "$s" "$entry"
+  done | sort -n
+)
+shopt -u nullglob dotglob
+
+if [ "${#candidates[@]}" -eq 0 ]; then
+  log "tmp-evict: usage ${cur}% but no eligible candidates; nothing to do"
+  exit 1
+fi
+
+# Delete in order until usage drops below LOW, with open-deleted handling.
+for c in "${candidates[@]}"; do
+  cur=$(pct)
+  [ "$cur" -lt "$LOW" ] && break
+  IFS=$'\t' read -r _score path <<< "$c"
+  prev=$cur
+  log "tmp-evict: deleting $path (usage was ${cur}%)"
+  rm -rf -- "$path"
+  cur=$(pct)
+  if [ "$cur" -ge "$prev" ]; then
+    log "tmp-evict: note: usage did not drop after deleting $path (open-deleted writer holding space?)"
+  fi
+done
+
+cur=$(pct)
+log "tmp-evict: done (usage=${cur}%)"
+if [ "$cur" -ge "$LOW" ]; then
+  log "ERROR: tmp-evict could not drop /tmp below ${LOW}% (still ${cur}%); cap too small or exclusions too broad"
+  exit 1
+fi
+EVICT_SH
+if ! cmp -s "$_tmpevict_new" /usr/local/sbin/tmp-evict 2>/dev/null; then
+  install -m 0755 -o root -g root "$_tmpevict_new" /usr/local/sbin/tmp-evict
+fi
+rm -f "$_tmpevict_new"
+
+# tmp-evict.service + .timer
+_tmpevict_svc=$(mktemp)
+cat > "$_tmpevict_svc" <<'EOF'
+[Unit]
+Description=tmp eviction watcher (size-driven LRU)
+ConditionPathExists=/usr/local/sbin/tmp-evict
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tmp-evict
+EOF
+if ! cmp -s "$_tmpevict_svc" /etc/systemd/system/tmp-evict.service 2>/dev/null; then
+  install -m 0644 -o root -g root "$_tmpevict_svc" /etc/systemd/system/tmp-evict.service
+fi
+rm -f "$_tmpevict_svc"
+
+_tmpevict_timer=$(mktemp)
+cat > "$_tmpevict_timer" <<'EOF'
+[Unit]
+Description=Run tmp-evict every 5 min
+Requires=tmp-evict.service
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=tmp-evict.service
+
+[Install]
+WantedBy=timers.target
+EOF
+if ! cmp -s "$_tmpevict_timer" /etc/systemd/system/tmp-evict.timer 2>/dev/null; then
+  install -m 0644 -o root -g root "$_tmpevict_timer" /etc/systemd/system/tmp-evict.timer
+fi
+rm -f "$_tmpevict_timer"
+
+systemctl daemon-reload
+systemctl enable --now systemd-tmpfiles-clean.timer
+systemctl enable --now tmp-evict.timer
 
 # -----------------------------------------------------------------------------
 # Section 2: Docker Engine + Compose v2 (from Docker's apt repo, not Debian's)
@@ -982,6 +1230,7 @@ ExecStart=/usr/bin/restic backup --quiet \
   --exclude /workspace/agent-jobs/*/repos \
   --exclude /home/*/.cache \
   --exclude /var/lib/docker \
+  --exclude /workspace/.tmp \
   /workspace /home /etc/cloudflared /etc/claude-agent
 ExecStartPost=/usr/bin/restic forget --quiet --prune \
   --keep-daily 7 --keep-weekly 4 --keep-monthly 6

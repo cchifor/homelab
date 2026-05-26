@@ -207,14 +207,18 @@ resource "null_resource" "claude_worker_incus_bootstrap" {
       restic_password = var.claude_worker_restic_password
       c4_password     = var.claude_worker_c4_password
     })
-    destination = "/tmp/claude-worker-bootstrap.sh"
+    # Stage to /root rather than /tmp: /tmp on these VMs is a 12 GiB
+    # capped loopback (see claude-worker-bootstrap.sh.tftpl § "/tmp hygiene")
+    # — a forge-dry burst could fill /tmp and block the bootstrap upload
+    # chicken-and-egg.
+    destination = "/root/claude-worker-bootstrap.sh"
   }
 
   provisioner "remote-exec" {
     inline = [
-      "chmod +x /tmp/claude-worker-bootstrap.sh",
-      "sudo /tmp/claude-worker-bootstrap.sh",
-      "rm -f /tmp/claude-worker-bootstrap.sh",
+      "chmod +x /root/claude-worker-bootstrap.sh",
+      "sudo /root/claude-worker-bootstrap.sh",
+      "rm -f /root/claude-worker-bootstrap.sh",
     ]
   }
 }
