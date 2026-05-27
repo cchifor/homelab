@@ -860,6 +860,71 @@ systemctl enable --now docker-weekly-restart.timer
 systemctl restart docker
 
 # -----------------------------------------------------------------------------
+# Section 2.7: Critical-service CFS priority tier — keep SSH + observability
+# usable under VM saturation.
+#
+# When a docker-compose stack pushes the guest runqueue past ~50 and the
+# cgroup-v2 fair scheduler has to multiplex hundreds of runnable tasks across
+# 6 vCPUs, two things fail at once:
+#   1. sshd banner exchange exceeds the client timeout — `ssh c4@worker-N.lan`
+#      returns "Connection timed out during banner exchange" (observed on
+#      worker-3 at load 340, recovery required incus-exec from the host).
+#   2. claude-dashboard's tmux panels (k9s, gh-dash, oxker, journalctl, etc.)
+#      stall — exactly when the operator needs them most to diagnose.
+#
+# Mitigation: give the access path (sshd) and the observability layer
+# (claude-dashboard) cgroup-v2 cpu.weight well above the default 100, so the
+# CFS group scheduler routes most of the slice to them when contended. Cost is
+# zero when there's no contention — weights only matter under pressure.
+#
+# Tiering rationale:
+#   ssh.service               10000  (max) — access path must always work.
+#   claude-dashboard.service   1000  (10×) — observability stays responsive
+#                                            without making operator-launched
+#                                            work inside tmux absorb all CPU.
+#   (everything else, incl. docker-*.scope, kubepods.slice, user.slice — 100 default)
+# -----------------------------------------------------------------------------
+echo "==> [2.7/?] critical-service CPU/IO priority boost (sshd + claude-dashboard)"
+
+# --- sshd: access path (maximum weight) ---
+install -d /etc/systemd/system/ssh.service.d
+cat > /etc/systemd/system/ssh.service.d/cpu-priority.conf <<'EOF'
+[Service]
+CPUWeight=10000
+IOWeight=10000
+Nice=-10
+EOF
+
+# --- claude-dashboard: observability (modest 10× boost) ---
+# Drop-in written here even though the unit itself is created in Section 14;
+# systemd discovers drop-ins lazily when the unit is loaded, so order is fine.
+install -d /etc/systemd/system/claude-dashboard.service.d
+cat > /etc/systemd/system/claude-dashboard.service.d/cpu-priority.conf <<'EOF'
+[Service]
+CPUWeight=1000
+IOWeight=1000
+Nice=-5
+EOF
+
+systemctl daemon-reload
+
+# Restart sshd only if the live cpu.weight doesn't already match the drop-in;
+# avoids bouncing sshd on every bootstrap re-run. Existing connections survive
+# a restart (sshd's pre-fork model keeps per-session children alive), but
+# bouncing pointlessly costs ~1s of accept() unavailability.
+if [ "$(cat /sys/fs/cgroup/system.slice/ssh.service/cpu.weight 2>/dev/null)" != "10000" ]; then
+  systemctl restart ssh.service
+fi
+
+# For claude-dashboard the live cgroup only exists after Section 14 creates
+# the unit. If we're re-running and the cgroup already exists with the wrong
+# weight, restart the unit (KillMode=process keeps the spawned tmux alive).
+if [ -f /etc/systemd/system/claude-dashboard.service ] \
+  && [ "$(cat /sys/fs/cgroup/system.slice/claude-dashboard.service/cpu.weight 2>/dev/null)" != "1000" ]; then
+  systemctl restart claude-dashboard.service 2>/dev/null || true
+fi
+
+# -----------------------------------------------------------------------------
 # Section 3: Node.js 20 LTS + Claude Code CLI (per-user, no sudo npm)
 # -----------------------------------------------------------------------------
 echo "==> [3/?] Node.js + Claude Code"
@@ -1470,6 +1535,12 @@ ExecStart=/usr/local/bin/claude-dashboard
 # Don't kill the spawned tmux server when the service "stops" (oneshot exits).
 KillMode=process
 RemainAfterExit=yes
+# The unit's primary purpose is the tmux session + helper panels; user-launched
+# work runs inside that tmux and shares this cgroup. If a user process gets
+# OOM-killed by the kernel, don't mark the unit failed — the dashboard itself
+# is still serving its purpose. Default for services is "stop"; "continue" keeps
+# the unit active so reboots aren't required to recover from a one-off OOM.
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target
