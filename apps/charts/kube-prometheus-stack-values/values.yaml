@@ -77,6 +77,13 @@ grafana:
 # === Prometheus ===
 prometheus:
   prometheusSpec:
+    # Pin Prometheus to the control-plane VM. Each ARM worker node hosts a
+    # claude-worker macvlan VM, and a pod cannot reach the macvlan VM on its OWN
+    # host (parent<->child isolation), so running on a worker leaves that worker's
+    # node_exporter unscrapable — and adds load to the already-busy rdxa hosts.
+    # k3s-server has no macvlan guest, so it reaches all four workers. (2026-06-05)
+    nodeSelector:
+      kubernetes.io/hostname: k3s-server-01
     retention: 15d
     retentionSize: "40GiB"
     storageSpec:

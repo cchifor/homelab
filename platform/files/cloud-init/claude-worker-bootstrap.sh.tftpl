@@ -925,6 +925,32 @@ if [ -f /etc/systemd/system/claude-dashboard.service ] \
 fi
 
 # -----------------------------------------------------------------------------
+# Section 2.8: guest swapfile — OOM cushion
+# These 6 GiB VMs shipped with NO swap, so any spike past the ceiling went
+# straight to the kernel OOM-killer, which reaped processes (incl. sshd's
+# session children and user systemd) and wedged the whole VM into the
+# "pingable but no SSH banner" state (worker-2, 2026-06-05). A disk-backed
+# swapfile gives the kernel a reclaim valve so it throttles instead of killing.
+# Disk-backed (no host-RAM cost); swappiness=10 keeps it a safety valve, not a
+# first resort. Pairs with the dockerd cap (2.6) and the per-job cap (Section 10).
+# -----------------------------------------------------------------------------
+echo "==> [2.8/?] guest swapfile (OOM cushion)"
+
+SWAPFILE=/swapfile
+if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAPFILE"; then
+  if [ ! -f "$SWAPFILE" ]; then
+    fallocate -l 4G "$SWAPFILE" || dd if=/dev/zero of="$SWAPFILE" bs=1M count=4096 status=none
+  fi
+  chmod 0600 "$SWAPFILE"
+  mkswap "$SWAPFILE" >/dev/null
+  swapon "$SWAPFILE"
+fi
+grep -qE "^/swapfile[[:space:]]" /etc/fstab || echo "/swapfile none swap sw 0 0" >> /etc/fstab
+install -d /etc/sysctl.d
+printf 'vm.swappiness=10\n' > /etc/sysctl.d/99-swappiness.conf
+sysctl -q vm.swappiness=10
+
+# -----------------------------------------------------------------------------
 # Section 3: Node.js 20 LTS + Claude Code CLI (per-user, no sudo npm)
 # -----------------------------------------------------------------------------
 echo "==> [3/?] Node.js + Claude Code"
@@ -1159,6 +1185,58 @@ if [ "$(ufw status | head -1)" != "Status: active" ]; then
 fi
 
 # -----------------------------------------------------------------------------
+# Section 8.5: node_exporter — in-guest metrics for Prometheus
+# The kube-prometheus-stack node-exporter DaemonSet only covers the rdxa *hosts*;
+# the guest VMs were a blind spot (the 2026-06-05 OOM that wedged worker-2 went
+# unseen until sshd hung). node_exporter on the VM itself gives Prometheus the
+# in-guest signals the hypervisor can't see: node_vmstat_oom_kill (direct OOM
+# counter), node_pressure_* (PSI), node_memory_MemAvailable, swap usage, and
+# per-mount filesystem. Scraped at :9100 by the claude-worker ScrapeConfig.
+# Placed AFTER Section 8 so the first-run `ufw --force reset` can't wipe the
+# allow rule below.
+# -----------------------------------------------------------------------------
+echo "==> [8.5/?] node_exporter (in-guest metrics)"
+
+NODE_EXPORTER_VER="1.8.2"
+if [ ! -x /usr/local/bin/node_exporter ] \
+   || ! /usr/local/bin/node_exporter --version 2>&1 | grep -q "$NODE_EXPORTER_VER"; then
+  curl -fsSL "https://github.com/prometheus/node_exporter/releases/download/v$${NODE_EXPORTER_VER}/node_exporter-$${NODE_EXPORTER_VER}.linux-$${ARCH_GO}.tar.gz" \
+    | tar -xz -C /tmp
+  install -m 0755 "/tmp/node_exporter-$${NODE_EXPORTER_VER}.linux-$${ARCH_GO}/node_exporter" /usr/local/bin/node_exporter
+  rm -rf "/tmp/node_exporter-$${NODE_EXPORTER_VER}.linux-$${ARCH_GO}"
+fi
+
+id node-exporter >/dev/null 2>&1 \
+  || adduser --system --group --no-create-home --shell /usr/sbin/nologin node-exporter
+
+cat > /etc/systemd/system/node_exporter.service <<'EOF'
+[Unit]
+Description=Prometheus node_exporter (in-guest metrics)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=node-exporter
+Group=node-exporter
+Type=simple
+ExecStart=/usr/local/bin/node_exporter --web.listen-address=:9100
+Restart=on-failure
+RestartSec=5
+Nice=10
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now node_exporter.service
+
+# Let Prometheus (sourced from the k3s nodes on the LAN) scrape :9100.
+# Idempotent — ufw dedupes identical rules.
+ufw allow from 192.168.0.0/24 to any port 9100 proto tcp comment 'node_exporter scrape from LAN' || true
+
+# -----------------------------------------------------------------------------
 # Section 9: claude-grant-write helper (opt-in RW kubeconfig)
 # -----------------------------------------------------------------------------
 echo "==> [9/?] claude-grant-write"
@@ -1215,6 +1293,21 @@ Environment=CLAUDE_HOME=/home/claude-agent/.claude
 Environment=PATH=/home/claude-agent/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/bin/bash -c 'mkdir -p output && claude -p "$$(cat prompt.md)" --output-format json --allowed-tools "$$(cat allowed-tools.txt | tr "\n" "," | sed s/,$$//)" >> output/$$(date -u +%%Y%%m%%dT%%H%%M%%SZ).jsonl 2>&1'
 TimeoutStartSec=30min
+EOF
+
+# Memory cap for Claude jobs (drop-in). A runaway `claude` was observed
+# reserving ~70 GB and tripping the kernel OOM-killer, which wedged the whole
+# VM (sshd couldn't fork; worker-2, 2026-06-05). Bounding each job to its own
+# cgroup means an overrun is cgroup-OOM-killed in isolation — sshd, docker, and
+# the other jobs survive. MemoryHigh throttles into swap (Section 2.8) before
+# MemoryMax hard-kills. Same drop-in style as the dockerd cap (Section 2.6).
+install -d /etc/systemd/system/claude-job@.service.d
+cat > /etc/systemd/system/claude-job@.service.d/10-memory-cap.conf <<'EOF'
+[Service]
+MemoryAccounting=yes
+MemoryHigh=2G
+MemoryMax=2560M
+MemorySwapMax=2G
 EOF
 
 # Example job 1: longhorn-health (every 6 hours)

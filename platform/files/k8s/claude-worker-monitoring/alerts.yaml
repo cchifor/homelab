@@ -1,0 +1,83 @@
+# PrometheusRule — alerts on claude-worker memory/disk pressure.
+#
+# Closes the "next OOM is invisible" gap called out in
+# plans/2026-05-24-claude-worker-tmp-cleanup-plan.md (deferred Layer 5) and
+# realized on 2026-06-05 when worker-2 OOM-thrashed unseen. Fires into the
+# existing kube-prometheus-stack Alertmanager (visible in the Alertmanager UI
+# and Grafana). Wiring a notification receiver (email/slack/ntfy) is a separate
+# step — Alertmanager currently has no external route configured.
+#
+# Picked up via ruleSelectorNilUsesHelmValues=false (see kube-prometheus-stack
+# values) + the release label.
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: claude-worker-memory
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: claude-worker.memory
+      rules:
+        # The exact failure mode from 2026-06-05: the kernel OOM-killer fired.
+        # node_vmstat_oom_kill is a monotonic counter; any increase = a kill.
+        - alert: ClaudeWorkerOOMKill
+          expr: increase(node_vmstat_oom_kill{job="claude-worker-node"}[10m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "OOM kill on {{ $labels.worker }}"
+            description: "{{ $value | printf \"%.0f\" }} OOM kill(s) in the last 10m on {{ $labels.worker }} ({{ $labels.instance }}). The kernel is reaping processes under memory pressure — sshd/guest-agent may wedge next."
+
+        - alert: ClaudeWorkerMemoryCritical
+          expr: (node_memory_MemAvailable_bytes{job="claude-worker-node"} / node_memory_MemTotal_bytes{job="claude-worker-node"}) < 0.08
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Low memory on {{ $labels.worker }}"
+            description: "MemAvailable < 8% for 5m on {{ $labels.worker }} ({{ $labels.instance }}). Approaching OOM."
+
+        - alert: ClaudeWorkerSwapExhausted
+          expr: |
+            (node_memory_SwapFree_bytes{job="claude-worker-node"}
+             / node_memory_SwapTotal_bytes{job="claude-worker-node"}) < 0.15
+            and node_memory_SwapTotal_bytes{job="claude-worker-node"} > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Swap >85% used on {{ $labels.worker }}"
+            description: "The swap safety valve is nearly full on {{ $labels.worker }} — the next spike has nowhere to go."
+
+        - alert: ClaudeWorkerMemoryPressure
+          expr: rate(node_pressure_memory_waiting_seconds_total{job="claude-worker-node"}[5m]) > 0.2
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Sustained memory pressure (PSI) on {{ $labels.worker }}"
+            description: "Tasks stalled on memory >20% of wall-clock for 10m on {{ $labels.worker }} — thrashing into swap."
+
+        - alert: ClaudeWorkerDiskFull
+          expr: |
+            (node_filesystem_avail_bytes{job="claude-worker-node",fstype=~"ext4|xfs"}
+             / node_filesystem_size_bytes{job="claude-worker-node",fstype=~"ext4|xfs"}) < 0.10
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Filesystem >90% full on {{ $labels.worker }}"
+            description: "{{ $labels.mountpoint }} on {{ $labels.worker }} is over 90% full — the /tmp-fill class of incident (2026-05-23)."
+
+        - alert: ClaudeWorkerNodeExporterDown
+          expr: up{job="claude-worker-node"} == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "node_exporter unreachable on {{ $labels.instance }}"
+            description: "Prometheus can't scrape {{ $labels.instance }}:9100 for 5m — the VM may be wedged, or node_exporter/ufw is misconfigured."

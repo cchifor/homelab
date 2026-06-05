@@ -1,0 +1,59 @@
+# Prometheus ScrapeConfig — scrapes the in-guest node_exporter on each
+# claude-worker VM (installed by claude-worker-bootstrap.sh.tftpl §8.5).
+#
+# This is the in-guest complement to incus-monitoring/scrapeconfig.yaml:
+# the Incus /1.0/metrics endpoint gives hypervisor-side per-VM stats, but only
+# the guest's own node_exporter exposes node_vmstat_oom_kill, node_pressure_*
+# (PSI), MemAvailable, and per-mount filesystem usage — the signals needed to
+# catch the 2026-06-05 OOM that wedged worker-2 before sshd hangs.
+#
+# Plain HTTP on :9100 (LAN-only, gated by ufw on each VM). Picked up by the
+# kube-prometheus-stack Prometheus CR via its scrapeConfigSelector
+# (release=kube-prometheus-stack), same as the incus-cluster ScrapeConfig.
+
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: claude-worker-node
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  jobName: claude-worker-node
+  scheme: HTTP
+  metricsPath: /metrics
+  scrapeInterval: 30s
+  scrapeTimeout: 15s
+  staticConfigs:
+    - targets:
+        - 192.168.0.141:9100
+        - 192.168.0.142:9100
+        - 192.168.0.143:9100
+        - 192.168.0.144:9100
+      labels:
+        cluster: home-lab
+        fleet: claude-worker
+  relabelings:
+    # Map target IP -> friendly worker name so dashboards/alerts read
+    # claude-worker-N rather than raw IPs.
+    - sourceLabels: [__address__]
+      regex: 192\.168\.0\.141:9100
+      targetLabel: worker
+      replacement: claude-worker-1
+    - sourceLabels: [__address__]
+      regex: 192\.168\.0\.142:9100
+      targetLabel: worker
+      replacement: claude-worker-2
+    - sourceLabels: [__address__]
+      regex: 192\.168\.0\.143:9100
+      targetLabel: worker
+      replacement: claude-worker-3
+    - sourceLabels: [__address__]
+      regex: 192\.168\.0\.144:9100
+      targetLabel: worker
+      replacement: claude-worker-4
+    # Cleaner instance label (strip :port).
+    - sourceLabels: [__address__]
+      regex: ([^:]+):.*
+      targetLabel: instance
+      replacement: $1
